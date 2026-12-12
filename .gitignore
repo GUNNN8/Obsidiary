@@ -1,0 +1,12 @@
+/node_modules/
+/dist/
+/dist-test/
+/vault/
+/.local-docs/
+.env
+.env.*
+*.bak-*
+*.log
+*.tgz
+.DS_Store
+Thumbs.db

@@ -1,0 +1,32 @@
+{
+  "name": "dsh-obsidiary",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Native DeepSeek Harness Cordis plugin for Obsidiary: dynamic dual-vault systemPrompt hot-index, agent/pre-step zero-turn Pre-Recall, agent/turn-stopping Auto-Dream 2.1, native left-sidebar Control Plane panel, and /obsidiary command.",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "engines": {
+    "node": ">=22.13.0",
+    "dsh": ">=0.2.0 <1.0.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar"
+      ]
+    }
+  }
+}

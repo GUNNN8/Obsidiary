@@ -1,0 +1,76 @@
+{
+  "name": "obsidiary",
+  "version": "0.1.0",
+  "description": "Obsidiary — Local-first, Obsidian-backed, vendor-neutral long-term memory infrastructure for AI Agents (Antigravity, DeepSeek Harness, Claude Code, Claude Desktop, Codex, and any MCP/CLI agent).",
+  "type": "module",
+  "license": "MIT",
+  "author": "Obsidiary Contributors",
+  "homepage": "https://github.com/GUNNN8/Obsidiary#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/GUNNN8/Obsidiary.git"
+  },
+  "bugs": {
+    "url": "https://github.com/GUNNN8/Obsidiary/issues"
+  },
+  "keywords": [
+    "obsidiary",
+    "mcp",
+    "obsidian",
+    "ai-agent",
+    "long-term-memory",
+    "knowledge-graph",
+    "ppr",
+    "sqlite",
+    "local-first",
+    "claude-code",
+    "claude-desktop",
+    "codex",
+    "deepseek-harness",
+    "antigravity"
+  ],
+  "files": [
+    "dist",
+    "packages/dsh-obsidiary",
+    "README.md",
+    "README.zh-CN.md",
+    "CHANGELOG.md",
+    "SECURITY.md",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": "./dist/mcp.js",
+    "./cli": "./dist/cli.js",
+    "./dsh-plugin": "./dist/dsh-plugin.js",
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "obsidiary": "./dist/cli.js",
+    "obsidiary-mcp": "./dist/mcp.js"
+  },
+  "scripts": {
+    "build:ui": "node scripts/build-ui.mjs",
+    "build": "tsc && node scripts/build-ui.mjs",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.ui.json --noEmit",
+    "test": "node --test dist-test/tests/*.test.js",
+    "test:build": "tsc -p tsconfig.test.json",
+    "eval": "tsc -p tsconfig.test.json && node dist-test/eval/benchmark.js",
+    "check:privacy": "node scripts/privacy-check.mjs",
+    "check": "npm run typecheck && npm run build && npm run test:build && npm test && npm run check:privacy",
+    "prepublishOnly": "npm run check"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "yaml": "^2.9.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.0.4",
+    "@types/node": "^26.6.11",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.0.2"
+  }
+}
