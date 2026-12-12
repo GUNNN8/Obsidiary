@@ -157,6 +157,52 @@ function walkFallback(dir, relBase = '') {
   return results;
 }
 
+function escapeRegex(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function loadLocalBlocklist() {
+  const overridePath = process.env.OBSIDIARY_PRIVACY_BLOCKLIST?.trim();
+  const blocklistPath = overridePath
+    ? path.resolve(overridePath)
+    : path.join(rootDir, '.local-docs', 'privacy-blocklist.txt');
+  if (!fs.existsSync(blocklistPath)) {
+    return [];
+  }
+  const raw = fs.readFileSync(blocklistPath, 'utf8');
+  const rules = [];
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (trimmed.startsWith('re:')) {
+      const pattern = trimmed.slice(3).trim();
+      if (!pattern) continue;
+      rules.push({ label: trimmed, regex: new RegExp(pattern, 'gi') });
+    } else if (/^[A-Za-z0-9._-]+$/.test(trimmed)) {
+      rules.push({ label: trimmed, regex: new RegExp(`\\b${escapeRegex(trimmed)}\\b`, 'gi') });
+    } else {
+      rules.push({ label: trimmed, regex: new RegExp(escapeRegex(trimmed), 'gi') });
+    }
+  }
+  return rules;
+}
+
+function collectStagedFiles() {
+  const out = execFileSync(
+    'git',
+    ['diff', '--cached', '-z', '--name-only', '--diff-filter=ACMR'],
+    { cwd: rootDir, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 },
+  );
+  return [...new Set(out.split('\0').filter(Boolean).map((p) => p.replace(/\\/g, '/')))].sort();
+}
+
+function readStagedBuffer(rel) {
+  return execFileSync('git', ['show', `:${rel}`], {
+    cwd: rootDir,
+    maxBuffer: 32 * 1024 * 1024,
+  });
+}
+
 function collectFiles() {
   try {
     const out = execFileSync(
@@ -203,7 +249,7 @@ function isAllowedEmail(email) {
   return ALLOWED_EMAIL_DOMAINS.some((allowed) => domain === allowed || domain.endsWith(`.${allowed}`));
 }
 
-function scanLine(file, lineNum, line, violations) {
+function scanLine(file, lineNum, line, violations, blocklistRules = []) {
   // 1a. Windows user home path: C:/Users/<name> or C:\Users\<name>
   const winUserRe = /[A-Za-z]:[/\\]Users[/\\]([A-Za-z0-9._-]+)/gi;
   for (const m of line.matchAll(winUserRe)) {
@@ -318,44 +364,106 @@ function scanLine(file, lineNum, line, violations) {
       });
     }
   }
+
+  // 5. Optional local-only blocklist (.local-docs/privacy-blocklist.txt, gitignored)
+  for (const rule of blocklistRules) {
+    rule.regex.lastIndex = 0;
+    const match = rule.regex.exec(line);
+    if (match) {
+      violations.push({
+        file,
+        line: lineNum,
+        rule: 'local-blocklist',
+        match: match[0],
+        message: `Blocked by local privacy blocklist ("${match[0]}"). Remove or replace with a synthetic fixture.`,
+      });
+    }
+  }
+}
+
+function parseCliOptions(argv) {
+  const staged = argv.includes('--staged');
+  const explicitFiles = [];
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--file' && argv[i + 1]) {
+      explicitFiles.push(argv[i + 1]);
+      i++;
+    }
+  }
+  return { staged, explicitFiles };
 }
 
 function main() {
-  const files = collectFiles();
+  const { staged, explicitFiles } = parseCliOptions(process.argv.slice(2));
+  const blocklistRules = loadLocalBlocklist();
   const violations = [];
   let scanned = 0;
 
-  for (const rel of files) {
-    if (SKIP_FILES.has(rel)) continue;
-    if (rel.startsWith('.local-docs/')) continue;
-    const ext = path.extname(rel).toLowerCase();
-    if (BINARY_EXTS.has(ext)) continue;
+  if (explicitFiles.length > 0) {
+    for (const target of explicitFiles) {
+      const abs = path.resolve(target);
+      if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
+      const buf = fs.readFileSync(abs);
+      if (isBinaryBuffer(buf)) continue;
+      scanned++;
+      const label = path.relative(rootDir, abs).replace(/\\/g, '/');
+      const lines = buf.toString('utf8').split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        scanLine(label, i + 1, lines[i], violations, blocklistRules);
+      }
+    }
+  } else {
+    const files = staged ? collectStagedFiles() : collectFiles();
+    for (const rel of files) {
+      if (rel.startsWith('.local-docs/')) {
+        if (staged) {
+          violations.push({
+            file: rel,
+            line: 1,
+            rule: 'local-docs-staged',
+            match: rel,
+            message: 'Refusing to commit file inside .local-docs/ (internal/private workspace folder).',
+          });
+        }
+        continue;
+      }
+      if (SKIP_FILES.has(rel)) continue;
+      const ext = path.extname(rel).toLowerCase();
+      if (BINARY_EXTS.has(ext)) continue;
 
-    const abs = path.join(rootDir, rel);
-    if (!fs.existsSync(abs)) continue;
-    const stat = fs.statSync(abs);
-    if (!stat.isFile()) continue;
+      let buf;
+      if (staged) {
+        buf = readStagedBuffer(rel);
+      } else {
+        const abs = path.join(rootDir, rel);
+        if (!fs.existsSync(abs)) continue;
+        const stat = fs.statSync(abs);
+        if (!stat.isFile()) continue;
+        buf = fs.readFileSync(abs);
+      }
+      if (isBinaryBuffer(buf)) continue;
 
-    const buf = fs.readFileSync(abs);
-    if (isBinaryBuffer(buf)) continue;
-
-    scanned++;
-    const content = buf.toString('utf8');
-    const lines = content.split(/\r?\n/);
-    for (let i = 0; i < lines.length; i++) {
-      scanLine(rel, i + 1, lines[i], violations);
+      scanned++;
+      const content = buf.toString('utf8');
+      const lines = content.split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        scanLine(rel, i + 1, lines[i], violations, blocklistRules);
+      }
     }
   }
 
+  const modeTag = staged ? ' (staged)' : '';
+  const blocklistTag = blocklistRules.length > 0 ? ` [local blocklist: ${blocklistRules.length} rule(s)]` : '';
+
   if (violations.length > 0) {
-    console.error(`[privacy-check] FAILED: ${violations.length} violation(s) found across ${scanned} file(s):\n`);
+    console.error(`[privacy-check] FAILED${modeTag}: ${violations.length} violation(s) found across ${scanned} file(s)${blocklistTag}:\n`);
     for (const v of violations) {
       console.error(`  ${v.file}:${v.line} [${v.rule}] ${v.message}`);
     }
     process.exit(1);
   }
 
-  console.log(`[privacy-check] OK: 0 violations across ${scanned} file(s).`);
+  console.log(`[privacy-check] OK${modeTag}: 0 violations across ${scanned} file(s)${blocklistTag}.`);
 }
 
 main();

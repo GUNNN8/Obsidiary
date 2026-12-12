@@ -507,6 +507,35 @@ test('Doctor & Scaffold: exact Node >=22.13.0 check, distUiOk check, and neutral
     const mcpHead = fs.readFileSync(path.resolve('dist/mcp.js'), 'utf8').slice(0, 32);
     assert.ok(cliHead.startsWith('#!/usr/bin/env node\n'), `Expected LF shebang in dist/cli.js, got ${JSON.stringify(cliHead)}`);
     assert.ok(mcpHead.startsWith('#!/usr/bin/env node\n'), `Expected LF shebang in dist/mcp.js, got ${JSON.stringify(mcpHead)}`);
+
+    // 6. privacy-check.mjs supports optional local blocklist via OBSIDIARY_PRIVACY_BLOCKLIST
+    const blocklistPath = path.join(tmp, 'blocklist.txt');
+    fs.writeFileSync(blocklistPath, '# comment\nSecretCodenameXYZ\n内部代号九号\n', 'utf8');
+    const badFixture = path.join(tmp, 'bad.md');
+    fs.writeFileSync(badFixture, 'Leaked SecretCodenameXYZ and 内部代号九号 here.\n', 'utf8');
+    const cleanFixture = path.join(tmp, 'clean.md');
+    fs.writeFileSync(cleanFixture, 'Totally clean open-source documentation.\n', 'utf8');
+
+    const blockedRun = spawnSync(
+      process.execPath,
+      [path.resolve('scripts/privacy-check.mjs'), '--file', badFixture],
+      {
+        env: { ...process.env, OBSIDIARY_PRIVACY_BLOCKLIST: blocklistPath },
+        encoding: 'utf8',
+      },
+    );
+    assert.equal(blockedRun.status, 1);
+    assert.match(blockedRun.stderr, /local-blocklist/);
+
+    const cleanRun = spawnSync(
+      process.execPath,
+      [path.resolve('scripts/privacy-check.mjs'), '--file', cleanFixture],
+      {
+        env: { ...process.env, OBSIDIARY_PRIVACY_BLOCKLIST: blocklistPath },
+        encoding: 'utf8',
+      },
+    );
+    assert.equal(cleanRun.status, 0);
   } finally {
     if (prevCfgEnv === undefined) delete process.env.OBSIDIARY_CONFIG_PATH;
     else process.env.OBSIDIARY_CONFIG_PATH = prevCfgEnv;
