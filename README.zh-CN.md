@@ -6,6 +6,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
+[![npm version](https://img.shields.io/npm/v/%40gunnn8%2Fobsidiary.svg)](https://www.npmjs.com/package/@gunnn8/obsidiary)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node >= 22.13](https://img.shields.io/badge/Node-%3E%3D22.13.0-339933.svg)](https://nodejs.org/)
 [![MCP Compatible](https://img.shields.io/badge/Protocol-MCP%20%2B%20MCP%20Apps-6366f1.svg)](https://modelcontextprotocol.io/)
