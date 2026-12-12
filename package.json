@@ -48,8 +48,8 @@
     "./package.json": "./package.json"
   },
   "bin": {
-    "obsidiary": "./dist/cli.js",
-    "obsidiary-mcp": "./dist/mcp.js"
+    "obsidiary": "dist/cli.js",
+    "obsidiary-mcp": "dist/mcp.js"
   },
   "scripts": {
     "build:ui": "node scripts/build-ui.mjs",
