@@ -95,7 +95,16 @@ flowchart TD
 - **pnpm**（推荐）或 **npm**
 - **Obsidian**（可选，用于浏览与图谱可视化；关闭 Obsidian 时引擎同样毫秒级读写）
 
-### 方式一：从源码克隆构建（推荐）
+### 方式一：通过 npm 全局安装（推荐）
+
+```bash
+npm install -g @gunnn8/obsidiary
+```
+
+> **为什么不要用 `npx @gunnn8/obsidiary connect`？**
+> `connect` 会把 `dist/mcp.js` 与各 Hook 脚本的绝对路径写入客户端配置文件。若通过 `npx` / `pnpm dlx` 临时缓存目录（`_npx`）执行 `connect`，缓存清理后客户端将无法启动 MCP 与钩子。请务必先 `npm install -g @gunnn8/obsidiary` 或克隆源码构建后再运行 `connect`。
+
+### 方式二：从源码克隆构建
 
 支持 `pnpm` 与纯 `npm` 双通：
 
@@ -114,15 +123,6 @@ pnpm run build
 # 可选：注册全局命令行工具 `obsidiary` / `obsidiary-mcp`
 npm link
 ```
-
-### 方式二：通过 npm 全局安装（发布 npm 后）
-
-```bash
-npm install -g obsidiary
-```
-
-> **为什么不要用 `npx obsidiary connect`？**
-> `connect` 会把 `dist/mcp.js` 与各 Hook 脚本的绝对路径写入客户端配置文件。若通过 `npx` / `pnpm dlx` 临时缓存目录（`_npx`）执行 `connect`，缓存清理后客户端将无法启动 MCP 与钩子。请务必先 `npm install -g obsidiary` 或克隆源码构建后再运行 `connect`。
 
 ### 初始化并接入客户端
 
@@ -231,7 +231,7 @@ obsidiary embed [--force]                                   # 差量补齐或全
 - **完全卸载**：
   ```bash
   obsidiary disconnect --target all   # 清理所有客户端 MCP/Hook/规则/技能（自动保留 .bak 备份）
-  npm unlink -g obsidiary             # 若全局安装则运行 npm uninstall -g obsidiary
+  npm uninstall -g @gunnn8/obsidiary  # 若源码 npm link 则运行 npm unlink -g @gunnn8/obsidiary
   # 可选：手动删除 ~/.obsidiary/（本机配置与 SQLite 快照）。你的 Markdown 笔记 Vault 始终完好无损！
   ```
 

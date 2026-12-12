@@ -1687,7 +1687,7 @@ export function connectTargets(params: {
   const dryRun = Boolean(params.dryRun);
   const ephemeralNpx = isEphemeralNpxPath(params.projectRoot) || isEphemeralNpxPath(env.mcpEntryJs);
   const npxWarning = ephemeralNpx
-    ? `Warning: detected ephemeral npx/dlx cache path (${toForwardSlash(params.projectRoot)}). Registered MCP/hook script paths may break once the temporary cache is cleared; install globally with \`npm install -g obsidiary\` or clone from source, then re-run \`obsidiary connect\`.`
+    ? `Warning: detected ephemeral npx/dlx cache path (${toForwardSlash(params.projectRoot)}). Registered MCP/hook script paths may break once the temporary cache is cleared; install globally with \`npm install -g @gunnn8/obsidiary\` or clone from source, then re-run \`obsidiary connect\`.`
     : undefined;
 
   return params.targets.map((target) => {

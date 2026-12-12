@@ -1290,7 +1290,7 @@ export async function runCli(argv: string[]): Promise<void> {
         } else {
           if (isEphemeralNpxPath(projectRoot)) {
             console.warn(
-              `[WARN] 检测到当前正从 npx/dlx 临时缓存运行 (${toForwardSlash(projectRoot)})。临时目录被清理后客户端 MCP/Hook 路径会失效，强烈建议先全局安装 \`npm install -g obsidiary\` 或从源码克隆后再执行 \`obsidiary connect\`。\n`,
+              `[WARN] 检测到当前正从 npx/dlx 临时缓存运行 (${toForwardSlash(projectRoot)})。临时目录被清理后客户端 MCP/Hook 路径会失效，强烈建议先全局安装 \`npm install -g @gunnn8/obsidiary\` 或从源码克隆后再执行 \`obsidiary connect\`。\n`,
             );
           }
           for (const r of reports) {

@@ -485,10 +485,10 @@ test('Doctor & Scaffold: exact Node >=22.13.0 check, distUiOk check, and neutral
       'Standalone vault must not falsely bind its parent directory as obsidiary workspace_paths',
     );
 
-    // 4. Inside an actual Obsidiary source repo (parent has package.json name="obsidiary"), workspace_paths IS written
+    // 4. Inside an actual Obsidiary source repo (parent has package.json name="@gunnn8/obsidiary"), workspace_paths IS written
     const repoDir = path.join(tmp, 'obsidiary-repo');
     fs.mkdirSync(repoDir, { recursive: true });
-    fs.writeFileSync(path.join(repoDir, 'package.json'), JSON.stringify({ name: 'obsidiary' }), 'utf8');
+    fs.writeFileSync(path.join(repoDir, 'package.json'), JSON.stringify({ name: '@gunnn8/obsidiary' }), 'utf8');
     const inRepoVault = path.join(repoDir, 'vault');
     const inRepoCfg = resolveConfig({
       vaultPath: inRepoVault,

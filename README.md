@@ -95,7 +95,16 @@ flowchart TD
 - **pnpm** (recommended) or **npm**
 - **Obsidian** (optional, for browsing and Graph View; Obsidiary works even when Obsidian is closed)
 
-### Option 1: Install from Source (Recommended)
+### Option 1: Global npm Install (Recommended)
+
+```bash
+npm install -g @gunnn8/obsidiary
+```
+
+> **Why not `npx @gunnn8/obsidiary connect`?**
+> `connect` writes the absolute path of `dist/mcp.js` and hook scripts into your AI clients' config files. Running `connect` from an ephemeral `npx` / `pnpm dlx` cache directory (`_npx`) will break clients once npm clears its cache. Always install globally (`npm install -g @gunnn8/obsidiary`) or clone from source before running `connect`.
+
+### Option 2: Install from Source
 
 Works identically with either `pnpm` or `npm`:
 
@@ -114,15 +123,6 @@ pnpm run build
 # Register global `obsidiary` and `obsidiary-mcp` commands (optional)
 npm link
 ```
-
-### Option 2: Global npm Install (Once Published to npm)
-
-```bash
-npm install -g obsidiary
-```
-
-> **Why not `npx obsidiary connect`?**
-> `connect` writes the absolute path of `dist/mcp.js` and hook scripts into your AI clients' config files. Running `connect` from an ephemeral `npx` / `pnpm dlx` cache directory (`_npx`) will break clients once npm clears its cache. Always install globally (`npm install -g obsidiary`) or clone from source before running `connect`.
 
 ### Initialize & Connect Clients
 
@@ -231,7 +231,7 @@ obsidiary embed [--force]                                   # Incremental or ful
 - **Full uninstall**:
   ```bash
   obsidiary disconnect --target all   # Cleanly removes MCP/hooks/rules/skills with .bak backups
-  npm unlink -g obsidiary             # Or: npm uninstall -g obsidiary
+  npm uninstall -g @gunnn8/obsidiary  # Or: npm unlink -g @gunnn8/obsidiary
   # Optional: delete ~/.obsidiary/ (config & SQLite snapshots). Your Markdown Vault remains untouched!
   ```
 

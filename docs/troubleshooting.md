@@ -12,7 +12,7 @@ Obsidiary uses Node's built-in `node:sqlite` module to avoid native C++ build to
 If `obsidiary connect` warns about an `_npx` or `pnpm/dlx` path:
 - `connect` writes absolute paths to `dist/mcp.js` and hook scripts into client config files;
 - Temporary `npx` caches are periodically evicted, which breaks MCP startup and hooks.
-- **Fix**: Install globally (`npm install -g obsidiary`) or clone from source and run `pnpm install && pnpm run build && npm link`, then re-run `obsidiary connect`.
+- **Fix**: Install globally (`npm install -g @gunnn8/obsidiary`) or clone from source and run `pnpm install && pnpm run build && npm link`, then re-run `obsidiary connect`.
 
 ### Pure `npm` Environment (Without `pnpm`)
 Obsidiary works identically with `npm`:
@@ -96,10 +96,10 @@ To cleanly remove all Obsidiary integrations while keeping your Obsidian Markdow
 # 1. Remove MCP entries, hooks, rules, commands, and skills from all connected clients (creates .bak backups)
 obsidiary disconnect --target all
 
-# 2. Remove the global CLI link/package
-npm unlink -g obsidiary
-# Or if installed globally from npm:
-# npm uninstall -g obsidiary
+# 2. Remove the global CLI package/link
+npm uninstall -g @gunnn8/obsidiary
+# Or if linked from source:
+# npm unlink -g @gunnn8/obsidiary
 
 # 3. (Optional) Remove local runtime config and SQLite snapshot cache:
 #    rm -rf ~/.obsidiary

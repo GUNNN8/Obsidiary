@@ -270,7 +270,7 @@ verified_at: ${now}
     const parentPkgPath = path.join(vaultParent, 'package.json');
     if (fs.existsSync(parentPkgPath)) {
       const parentPkg = JSON.parse(fs.readFileSync(parentPkgPath, 'utf8')) as { name?: unknown };
-      if (parentPkg?.name === 'obsidiary') {
+      if (parentPkg?.name === 'obsidiary' || parentPkg?.name === '@gunnn8/obsidiary') {
         seedWorkspacePathsBlock = `workspace_paths:\n  - ${toForwardSlash(vaultParent)}\n`;
       }
     }
