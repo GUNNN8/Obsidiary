@@ -16,6 +16,7 @@ import {
   buildAntigravityHooksJson,
   buildClaudeCodeHookCommand,
   buildPortableNodeHookCommand,
+  formatNodeBinForShell,
 } from '../src/adapters/templates.js';
 import { resolveConfig, toForwardSlash, writeUserConfigFile } from '../src/config.js';
 import { isSupportedNodeVersion, runDoctorReport } from '../src/governance/doctor.js';
@@ -551,11 +552,12 @@ test('Cross-platform: portable --vault hooks, --node-bin propagation, newline gu
     );
     assert.ok(fs.readFileSync(path.join(env.dshHome, 'cordis.patch.yml'), 'utf8').includes(customNode));
     assert.ok(fs.readFileSync(path.join(homeDir, '.claude.json'), 'utf8').includes(customNode));
+    const expectedNodePrefix = `${formatNodeBinForShell(customNode)} `;
     const claudeSettings = JSON.parse(
       fs.readFileSync(path.join(homeDir, '.claude', 'settings.json'), 'utf8'),
     ) as { hooks: { SessionStart: { hooks: { command: string }[] }[] } };
     assert.ok(
-      claudeSettings.hooks.SessionStart[0]?.hooks[0]?.command.startsWith(`"${customNode}" `),
+      claudeSettings.hooks.SessionStart[0]?.hooks[0]?.command.startsWith(expectedNodePrefix),
     );
     assert.ok(fs.readFileSync(env.claudeDesktopConfigPath!, 'utf8').includes(customNode));
     assert.ok(fs.readFileSync(path.join(homeDir, '.codex', 'config.toml'), 'utf8').includes(customNode));
@@ -563,7 +565,7 @@ test('Cross-platform: portable --vault hooks, --node-bin propagation, newline gu
       fs.readFileSync(path.join(homeDir, '.codex', 'hooks.json'), 'utf8'),
     ) as { hooks: { SessionStart: { hooks: { command: string }[] }[] } };
     assert.ok(
-      codexHooks.hooks.SessionStart[0]?.hooks[0]?.command.startsWith(`"${customNode}" `),
+      codexHooks.hooks.SessionStart[0]?.hooks[0]?.command.startsWith(expectedNodePrefix),
     );
   } finally {
     if (prevCfgEnv === undefined) delete process.env.OBSIDIARY_CONFIG_PATH;
