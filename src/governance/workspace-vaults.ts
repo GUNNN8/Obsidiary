@@ -57,10 +57,45 @@ function normalizeBinding(raw: WorkspaceVaultBinding): WorkspaceVaultBinding {
   };
 }
 
+function canonicalizePathBestEffort(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  // Preserve synthetic cross-OS Windows paths when running on POSIX
+  if (process.platform !== 'win32' && /^[A-Za-z]:[\\/]/.test(trimmed)) {
+    return trimmed;
+  }
+  const resolved = path.resolve(trimmed);
+  const tail: string[] = [];
+  let current = resolved;
+  while (true) {
+    try {
+      const real = fs.realpathSync(current);
+      return tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return resolved;
+      }
+      tail.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+function isSameCanonicalPath(pathA: string, pathB: string): boolean {
+  return (
+    normalizeFsPath(canonicalizePathBestEffort(pathA)) ===
+    normalizeFsPath(canonicalizePathBestEffort(pathB))
+  );
+}
+
 function isPathInsideOrEqual(candidate: string, root: string): boolean {
-  const normCand = normalizeFsPath(candidate);
-  const normRoot = normalizeFsPath(root);
+  const normCand = normalizeFsPath(canonicalizePathBestEffort(candidate));
+  const normRoot = normalizeFsPath(canonicalizePathBestEffort(root));
   return normCand === normRoot || normCand.startsWith(`${normRoot}/`);
+}
+
+function pathsOverlap(pathA: string, pathB: string): boolean {
+  return isPathInsideOrEqual(pathA, pathB) || isPathInsideOrEqual(pathB, pathA);
 }
 
 function escapeRegExp(text: string): string {
@@ -69,13 +104,21 @@ function escapeRegExp(text: string): string {
 
 function textMentionsWorkspacePath(text: string, workspacePath: string): boolean {
   if (!text.trim()) return false;
-  const forward = toForwardSlash(path.resolve(workspacePath)).replace(/\/+$/, '');
-  const back = forward.replace(/\//g, '\\');
-  const variants = forward === back ? [forward] : [forward, back];
+  const rawForward = toForwardSlash(path.resolve(workspacePath)).replace(/\/+$/, '');
+  const canonForward = toForwardSlash(canonicalizePathBestEffort(workspacePath)).replace(/\/+$/, '');
+  const variants = new Set<string>();
+  for (const fwd of [rawForward, canonForward]) {
+    if (fwd.length >= 4) {
+      variants.add(fwd);
+      variants.add(fwd.replace(/\//g, '\\'));
+    }
+  }
   const flags = process.platform === 'win32' ? 'i' : '';
   for (const variant of variants) {
-    if (variant.length < 4) continue;
-    const pattern = new RegExp(`(?<![A-Za-z0-9_])` + escapeRegExp(variant) + `(?=$|[\\s/\\\\,.;:)'"\`<>）\\]】])`, flags);
+    const pattern = new RegExp(
+      `(?<![A-Za-z0-9_])` + escapeRegExp(variant) + `(?=$|[\\s/\\\\,.;:)'"\`<>\\]，。、：；！？（）【】])`,
+      flags,
+    );
     if (pattern.test(text)) {
       return true;
     }
@@ -115,7 +158,7 @@ export function findWorkspaceVaultByCwd(
   for (const candidate of list) {
     for (const b of bindings) {
       if (isPathInsideOrEqual(candidate, b.workspacePath)) {
-        const len = normalizeFsPath(b.workspacePath).length;
+        const len = normalizeFsPath(canonicalizePathBestEffort(b.workspacePath)).length;
         if (!best || len > best.len) {
           best = { binding: b, len };
         }
@@ -138,9 +181,8 @@ export function findWorkspaceVaultByRef(
   // Match by workspacePath or vaultPath
   const looksLikePath = clean.includes('/') || clean.includes('\\') || /^[A-Za-z]:/.test(clean);
   if (looksLikePath) {
-    const normRef = normalizeFsPath(clean);
     const byExact = bindings.find(
-      (b) => normalizeFsPath(b.workspacePath) === normRef || normalizeFsPath(b.vaultPath) === normRef,
+      (b) => isSameCanonicalPath(b.workspacePath, clean) || isSameCanonicalPath(b.vaultPath, clean),
     );
     if (byExact) return byExact;
     return findWorkspaceVaultByCwd(clean, bindings);
@@ -152,8 +194,7 @@ export function findWorkspaceVaultByVaultPath(
   vaultPath: string,
   bindings = listWorkspaceVaults(),
 ): WorkspaceVaultBinding | undefined {
-  const norm = normalizeFsPath(vaultPath);
-  return bindings.find((b) => normalizeFsPath(b.vaultPath) === norm);
+  return bindings.find((b) => isSameCanonicalPath(b.vaultPath, vaultPath));
 }
 
 export function createWorkspaceVault(input: {
@@ -172,12 +213,11 @@ export function createWorkspaceVault(input: {
     throw new Error('workspacePath is required to create a workspace vault');
   }
   const absWorkspace = toForwardSlash(path.resolve(rawWs));
-  const normWorkspace = normalizeFsPath(absWorkspace);
   const existingBindings = listWorkspaceVaults();
 
   // Strict 1-to-1 invariant: each workspace can hold at most 1 bound vault
-  const alreadyBound = existingBindings.find(
-    (b) => normalizeFsPath(b.workspacePath) === normWorkspace,
+  const alreadyBound = existingBindings.find((b) =>
+    isSameCanonicalPath(b.workspacePath, absWorkspace),
   );
   if (alreadyBound) {
     const p = resolveEffectiveWorkspaceVaultPolicies(alreadyBound);
@@ -196,9 +236,18 @@ export function createWorkspaceVault(input: {
     };
   }
 
+  const overlappingWorkspace = existingBindings.find((b) =>
+    pathsOverlap(absWorkspace, b.workspacePath),
+  );
+  if (overlappingWorkspace) {
+    throw new Error(
+      `工作区路径 "${absWorkspace}" 与已绑定工作区 "@${overlappingWorkspace.slug}"（${overlappingWorkspace.workspacePath}）存在嵌套重叠，禁止创建嵌套或包含关系的工作区专属库`,
+    );
+  }
+
   const globalCfg = input.globalConfig ?? resolveConfig({ syncDshAgentsMd: false });
-  if (isPathInsideOrEqual(absWorkspace, globalCfg.vaultPath)) {
-    throw new Error('不能把全局公共 Vault 目录本身注册为工作区专属库');
+  if (pathsOverlap(absWorkspace, globalCfg.vaultPath)) {
+    throw new Error('不能把全局公共 Vault 目录或其上下级目录注册为工作区专属库');
   }
 
   const baseName = path.basename(absWorkspace) || 'workspace';
@@ -223,15 +272,14 @@ export function createWorkspaceVault(input: {
   const vaultPath = toForwardSlash(
     path.resolve(input.vaultPath?.trim() || getDefaultWorkspaceVaultPath(finalSlug)),
   );
-  const normVaultPath = normalizeFsPath(vaultPath);
-  if (normVaultPath === normalizeFsPath(globalCfg.vaultPath)) {
-    throw new Error('工作区专属库路径不能与全局公共 Vault 路径相同');
+  if (pathsOverlap(vaultPath, globalCfg.vaultPath)) {
+    throw new Error('工作区专属库路径不能与全局公共 Vault 路径相同或嵌套重叠');
   }
-  const collidingVault = existingBindings.find(
-    (b) => normalizeFsPath(b.vaultPath) === normVaultPath,
-  );
+  const collidingVault = existingBindings.find((b) => pathsOverlap(vaultPath, b.vaultPath));
   if (collidingVault) {
-    throw new Error(`目标记忆库目录 "${vaultPath}" 已被专属库 "@${collidingVault.slug}" 占用`);
+    throw new Error(
+      `目标记忆库目录 "${vaultPath}" 与专属库 "@${collidingVault.slug}" 的目录相同或存在嵌套重叠`,
+    );
   }
 
   const presetEngine: WorkspaceVaultEngineMode =
@@ -448,6 +496,8 @@ export function assertWriteBoundary(params: {
   title?: string;
   content?: string;
   summary?: string;
+  why?: string;
+  howToApply?: string;
   observations?: StructuredObservationInput[];
   type?: MemoryType;
   domain?: MemoryDomain;
@@ -466,6 +516,8 @@ export function assertWriteBoundary(params: {
       params.title ?? '',
       params.summary ?? '',
       params.content ?? '',
+      params.why ?? '',
+      params.howToApply ?? '',
       ...(params.observations ?? []).map((o) => `${o.text} ${o.context ?? ''}`),
     ].join('\n');
 
@@ -624,11 +676,24 @@ export class WorkspaceVaultRouter {
   }): ResolvedVaultAccess {
     this.globalService.reloadConfigIfChanged();
     const bindings = listWorkspaceVaults();
+    const activeSlugs = new Set(bindings.map((b) => b.slug.toLowerCase()));
+    for (const cachedSlug of [...this.localCache.keys()]) {
+      if (!activeSlugs.has(cachedSlug.toLowerCase())) {
+        this.evictCachedVault(cachedSlug);
+      }
+    }
 
-    const cwdCandidates = [params.cwd, ...(params.workspacePaths ?? [])].filter(
-      (p): p is string => Boolean(p?.trim()),
-    );
-    const cwdBinding = findWorkspaceVaultByCwd(cwdCandidates, bindings);
+    const serverCwdBinding = findWorkspaceVaultByCwd(process.cwd(), bindings);
+    const explicitCwd = params.cwd?.trim() ? params.cwd.trim() : undefined;
+    const explicitCwdBinding = explicitCwd ? findWorkspaceVaultByCwd(explicitCwd, bindings) : undefined;
+    // Only `params.cwd` (or consistent fallback to `process.cwd()` when omitted) determines caller workspace;
+    // note metadata `params.workspacePaths` MUST NEVER grant access to or unlock a workspace vault.
+    const effectiveCwdBinding = explicitCwd ? explicitCwdBinding : serverCwdBinding;
+    const writeMetadataBinding =
+      !effectiveCwdBinding && params.workspacePaths && params.workspacePaths.length > 0
+        ? findWorkspaceVaultByCwd(params.workspacePaths, bindings)
+        : undefined;
+    const writeGuardBinding = effectiveCwdBinding ?? writeMetadataBinding;
 
     // Check if any target URI explicitly carries `@slug`
     let inferredUriSlug: string | undefined;
@@ -650,10 +715,10 @@ export class WorkspaceVaultRouter {
 
     // Explicit dual-vault write requirement inside a bound workspace when `vault` is omitted
     if (!rawVault) {
-      if (params.operation === 'write' && cwdBinding && !params.bypassAccessControl) {
+      if (params.operation === 'write' && writeGuardBinding && !params.bypassAccessControl) {
         throw new WorkspaceVaultAccessError(
           'VAULT_REQUIRED_IN_WORKSPACE',
-          `当前工作区 "${cwdBinding.workspacePath}" 已绑定专属记忆库 "@${cwdBinding.slug}"。为防全局与局部库污染混淆，写入/修改/删除时必须显式指定 vault: "${cwdBinding.slug}"（本项目知识）或 vault: "global"（跨项目通用偏好/硬件/画像）。`,
+          `当前工作区 "${writeGuardBinding.workspacePath}" 已绑定专属记忆库 "@${writeGuardBinding.slug}"。为防全局与局部库污染混淆，写入/修改/删除时必须显式指定 vault: "${writeGuardBinding.slug}"（本项目知识）或 vault: "global"（跨项目通用偏好/硬件/画像）。`,
         );
       }
       assertTargetUrisMatchVault(params.targetUris ?? [], 'global');
@@ -661,7 +726,7 @@ export class WorkspaceVaultRouter {
         vaultSlug: 'global',
         isGlobal: true,
         service: this.globalService,
-        inBoundWorkspace: Boolean(cwdBinding),
+        inBoundWorkspace: Boolean(effectiveCwdBinding),
         crossWorkspaceUnlocked: false,
       };
     }
@@ -672,7 +737,7 @@ export class WorkspaceVaultRouter {
         vaultSlug: 'global',
         isGlobal: true,
         service: this.globalService,
-        inBoundWorkspace: Boolean(cwdBinding),
+        inBoundWorkspace: Boolean(effectiveCwdBinding),
         crossWorkspaceUnlocked: false,
       };
     }
@@ -688,16 +753,25 @@ export class WorkspaceVaultRouter {
     assertTargetUrisMatchVault(params.targetUris ?? [], targetBinding.slug);
 
     // Determine whether caller is physically inside the target binding's workspace
-    const inTargetWorkspace =
-      Boolean(cwdBinding && cwdBinding.slug === targetBinding.slug) ||
-      (cwdCandidates.length === 0 && isPathInsideOrEqual(process.cwd(), targetBinding.workspacePath));
+    let inTargetWorkspace = Boolean(
+      effectiveCwdBinding && effectiveCwdBinding.slug === targetBinding.slug,
+    );
+    // Anti-spoofing for strictLock: if the server process itself is physically running inside
+    // another bound workspace, NEVER allow caller-supplied `params.cwd` to unlock a strictLock vault.
+    if (
+      targetBinding.strictLock &&
+      serverCwdBinding &&
+      serverCwdBinding.slug !== targetBinding.slug
+    ) {
+      inTargetWorkspace = false;
+    }
 
     let crossWorkspaceUnlocked = false;
     if (!inTargetWorkspace && !params.bypassAccessControl) {
       if (targetBinding.strictLock) {
         throw new WorkspaceVaultAccessError(
           'STRICT_LOCK_FORBIDDEN',
-          `工作区专属库 "@${targetBinding.slug}" 已启用 strictLock 锁死模式，物理上仅允许在工作区 "${targetBinding.workspacePath}" 内访问，已拒绝跨区请求。`,
+          `工作区专属库 "@${targetBinding.slug}" 已启用 strictLock 锁死模式，物理上仅允许在其绑定工作区内访问，已拒绝跨区请求。`,
         );
       }
       if (!params.crossWorkspace) {

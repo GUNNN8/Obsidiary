@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { normalizeFsPath } from '../config.js';
 import type { ObsidianRegistryOpResult, ObsidianRegistrySyncResult } from '../types.js';
+import { atomicWriteFileSync, withVaultWriteLock } from './lock.js';
 
 interface ObsidianVaultEntry {
   path: string;
@@ -95,24 +96,11 @@ function readObsidianConfig(configPath: string): ObsidianConfigFile {
 }
 
 function writeObsidianConfigAtomic(configPath: string, data: ObsidianConfigFile): void {
-  const dir = path.dirname(configPath);
-  fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = path.join(
-    dir,
-    `.obsidian.json.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
-  );
-  try {
-    fs.writeFileSync(tmpPath, JSON.stringify(data), 'utf8');
-    fs.renameSync(tmpPath, configPath);
-  } finally {
-    if (fs.existsSync(tmpPath)) {
-      try {
-        fs.unlinkSync(tmpPath);
-      } catch {
-        // ignore cleanup error
-      }
-    }
-  }
+  atomicWriteFileSync(configPath, JSON.stringify(data));
+}
+
+function getObsidianLockPath(configPath: string): string {
+  return `${configPath}.obsidiary.lock`;
 }
 
 function generateVaultRegistryId(normVaultPath: string, existing: Record<string, unknown>): string {
@@ -147,39 +135,41 @@ export function registerObsidianVault(vaultPath: string): ObsidianRegistryOpResu
 
   const obsidianRunning = isObsidianRunning();
   try {
-    const data = readObsidianConfig(configPath);
-    const vaults: Record<string, ObsidianVaultEntry> =
-      data.vaults && typeof data.vaults === 'object' && !Array.isArray(data.vaults)
-        ? { ...data.vaults }
-        : {};
+    return withVaultWriteLock(getObsidianLockPath(configPath), () => {
+      const data = readObsidianConfig(configPath);
+      const vaults: Record<string, ObsidianVaultEntry> =
+        data.vaults && typeof data.vaults === 'object' && !Array.isArray(data.vaults)
+          ? { ...data.vaults }
+          : {};
 
-    const nativePath = path.resolve(vaultPath);
-    const targetNorm = normalizeFsPath(nativePath);
+      const nativePath = path.resolve(vaultPath);
+      const targetNorm = normalizeFsPath(nativePath);
 
-    for (const [id, entry] of Object.entries(vaults)) {
-      if (entry && typeof entry.path === 'string' && normalizeFsPath(entry.path) === targetNorm) {
-        return {
-          status: 'already-registered',
-          configPath,
-          vaultId: id,
-          obsidianRunning,
-        };
+      for (const [id, entry] of Object.entries(vaults)) {
+        if (entry && typeof entry.path === 'string' && normalizeFsPath(entry.path) === targetNorm) {
+          return {
+            status: 'already-registered' as const,
+            configPath,
+            vaultId: id,
+            obsidianRunning,
+          };
+        }
       }
-    }
 
-    const vaultId = generateVaultRegistryId(targetNorm, vaults);
-    vaults[vaultId] = {
-      path: nativePath,
-      ts: Date.now(),
-    };
+      const vaultId = generateVaultRegistryId(targetNorm, vaults);
+      vaults[vaultId] = {
+        path: nativePath,
+        ts: Date.now(),
+      };
 
-    writeObsidianConfigAtomic(configPath, { ...data, vaults });
-    return {
-      status: 'registered',
-      configPath,
-      vaultId,
-      obsidianRunning,
-    };
+      writeObsidianConfigAtomic(configPath, { ...data, vaults });
+      return {
+        status: 'registered' as const,
+        configPath,
+        vaultId,
+        obsidianRunning,
+      };
+    });
   } catch (err) {
     return {
       status: 'error',
@@ -207,37 +197,39 @@ export function unregisterObsidianVault(vaultPath: string): ObsidianRegistryOpRe
 
   const obsidianRunning = isObsidianRunning();
   try {
-    const data = readObsidianConfig(configPath);
-    const vaults: Record<string, ObsidianVaultEntry> =
-      data.vaults && typeof data.vaults === 'object' && !Array.isArray(data.vaults)
-        ? { ...data.vaults }
-        : {};
+    return withVaultWriteLock(getObsidianLockPath(configPath), () => {
+      const data = readObsidianConfig(configPath);
+      const vaults: Record<string, ObsidianVaultEntry> =
+        data.vaults && typeof data.vaults === 'object' && !Array.isArray(data.vaults)
+          ? { ...data.vaults }
+          : {};
 
-    const targetNorm = normalizeFsPath(vaultPath);
-    let removedCount = 0;
-    for (const [id, entry] of Object.entries(vaults)) {
-      if (entry && typeof entry.path === 'string' && normalizeFsPath(entry.path) === targetNorm) {
-        delete vaults[id];
-        removedCount++;
+      const targetNorm = normalizeFsPath(vaultPath);
+      let removedCount = 0;
+      for (const [id, entry] of Object.entries(vaults)) {
+        if (entry && typeof entry.path === 'string' && normalizeFsPath(entry.path) === targetNorm) {
+          delete vaults[id];
+          removedCount++;
+        }
       }
-    }
 
-    if (removedCount === 0) {
+      if (removedCount === 0) {
+        return {
+          status: 'not-found' as const,
+          configPath,
+          removedCount: 0,
+          obsidianRunning,
+        };
+      }
+
+      writeObsidianConfigAtomic(configPath, { ...data, vaults });
       return {
-        status: 'not-found',
+        status: 'unregistered' as const,
         configPath,
-        removedCount: 0,
+        removedCount,
         obsidianRunning,
       };
-    }
-
-    writeObsidianConfigAtomic(configPath, { ...data, vaults });
-    return {
-      status: 'unregistered',
-      configPath,
-      removedCount,
-      obsidianRunning,
-    };
+    });
   } catch (err) {
     return {
       status: 'error',
@@ -278,61 +270,67 @@ export function syncObsidianVaultRegistry(vaultPaths: string[]): ObsidianRegistr
   }
 
   const obsidianRunning = isObsidianRunning();
+  const hasExplicitObsidianOverride = Boolean(process.env.OBSIDIARY_OBSIDIAN_CONFIG_PATH?.trim());
   try {
-    const data = readObsidianConfig(configPath);
-    const vaults: Record<string, ObsidianVaultEntry> =
-      data.vaults && typeof data.vaults === 'object' && !Array.isArray(data.vaults)
-        ? { ...data.vaults }
-        : {};
+    return withVaultWriteLock(getObsidianLockPath(configPath), () => {
+      const data = readObsidianConfig(configPath);
+      const vaults: Record<string, ObsidianVaultEntry> =
+        data.vaults && typeof data.vaults === 'object' && !Array.isArray(data.vaults)
+          ? { ...data.vaults }
+          : {};
 
-    const existingNorms = new Set<string>();
-    for (const entry of Object.values(vaults)) {
-      if (entry && typeof entry.path === 'string' && entry.path.trim()) {
-        existingNorms.add(normalizeFsPath(entry.path));
+      const existingNorms = new Set<string>();
+      for (const entry of Object.values(vaults)) {
+        if (entry && typeof entry.path === 'string' && entry.path.trim()) {
+          existingNorms.add(normalizeFsPath(entry.path));
+        }
       }
-    }
 
-    const registered: string[] = [];
-    const alreadyPresent: string[] = [];
-    const skippedMissingDir: string[] = [];
-    const seen = new Set<string>();
+      const registered: string[] = [];
+      const alreadyPresent: string[] = [];
+      const skippedMissingDir: string[] = [];
+      const seen = new Set<string>();
 
-    for (const rawPath of vaultPaths) {
-      if (!rawPath?.trim()) continue;
-      const nativePath = path.resolve(rawPath);
-      const norm = normalizeFsPath(nativePath);
-      if (seen.has(norm)) continue;
-      seen.add(norm);
+      for (const rawPath of vaultPaths) {
+        if (!rawPath?.trim()) continue;
+        const nativePath = path.resolve(rawPath);
+        const norm = normalizeFsPath(nativePath);
+        if (seen.has(norm)) continue;
+        seen.add(norm);
 
-      if (!fs.existsSync(nativePath)) {
-        skippedMissingDir.push(nativePath);
-        continue;
+        if (!hasExplicitObsidianOverride && isInsideTmpDir(nativePath)) {
+          continue;
+        }
+        if (!fs.existsSync(nativePath)) {
+          skippedMissingDir.push(nativePath);
+          continue;
+        }
+        if (existingNorms.has(norm)) {
+          alreadyPresent.push(nativePath);
+          continue;
+        }
+        const vaultId = generateVaultRegistryId(norm, vaults);
+        vaults[vaultId] = {
+          path: nativePath,
+          ts: Date.now(),
+        };
+        existingNorms.add(norm);
+        registered.push(nativePath);
       }
-      if (existingNorms.has(norm)) {
-        alreadyPresent.push(nativePath);
-        continue;
+
+      if (registered.length > 0) {
+        writeObsidianConfigAtomic(configPath, { ...data, vaults });
       }
-      const vaultId = generateVaultRegistryId(norm, vaults);
-      vaults[vaultId] = {
-        path: nativePath,
-        ts: Date.now(),
+
+      return {
+        status: (registered.length > 0 ? 'synced' : 'up-to-date') as 'synced' | 'up-to-date',
+        configPath,
+        registered,
+        alreadyPresent,
+        skippedMissingDir,
+        obsidianRunning,
       };
-      existingNorms.add(norm);
-      registered.push(nativePath);
-    }
-
-    if (registered.length > 0) {
-      writeObsidianConfigAtomic(configPath, { ...data, vaults });
-    }
-
-    return {
-      status: registered.length > 0 ? 'synced' : 'up-to-date',
-      configPath,
-      registered,
-      alreadyPresent,
-      skippedMissingDir,
-      obsidianRunning,
-    };
+    });
   } catch (err) {
     return {
       status: 'error',

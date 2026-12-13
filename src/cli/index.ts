@@ -1,6 +1,5 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import {
   AGENT_TARGETS,
   connectTargets,
@@ -13,13 +12,15 @@ import {
 import {
   getUserConfigPath,
   loadUserConfig,
+  loadUserConfigStrict,
   resolveConfig,
+  resolveEffectiveConfigForVaultPath,
   resolveWorkspaceVaultConfig,
   saveUserConfig,
   toForwardSlash,
   writeUserConfigFile,
 } from '../config.js';
-import { runDoctorReport } from '../governance/doctor.js';
+import { getObsidiaryProjectRoot, runDoctorReport } from '../governance/doctor.js';
 import { resolveDreamTier } from '../governance/dream-llm.js';
 import { runDreamWorker } from '../governance/dream-worker.js';
 import { ObsidiaryService } from '../governance/service.js';
@@ -44,6 +45,7 @@ import {
   DREAM_REASONING_EFFORTS,
   EMBEDDING_PROVIDER_KINDS,
   MEMORY_DOMAINS,
+  MEMORY_STATUSES,
   MEMORY_TYPES,
   MEMORY_VISIBILITIES,
   RELATION_TYPES,
@@ -53,6 +55,7 @@ import {
   type DreamReasoningEffort,
   type EmbeddingProviderKind,
   type MemoryDomain,
+  type MemoryStatus,
   type MemoryType,
   type MemoryVisibility,
   type RelationType,
@@ -62,41 +65,134 @@ import {
   type WorkspaceVaultEngineMode,
 } from '../types.js';
 
-interface ParsedArgs {
+const SAVE_MEMORY_MODES = ['upsert', 'create', 'append', 'overwrite'] as const;
+type SaveMemoryMode = (typeof SAVE_MEMORY_MODES)[number];
+
+export const BOOLEAN_FLAGS = new Set<string>([
+  'json',
+  'help',
+  'version',
+  'archive',
+  'permanent',
+  'strict-lock',
+  'with-git',
+  'no-git',
+  'no-open',
+  'open',
+  'standalone',
+  'dry-run',
+  'force',
+  'gate',
+  'check-gate',
+  'apply-safe',
+  'worker',
+  'full',
+  'no-quiescence',
+  'no-auto-forget',
+  'no-save-config',
+  'include-private',
+  'include-archived',
+  'pinned',
+  'verified',
+  'remove',
+  'yes',
+  'all',
+  'scan',
+  'auto',
+  'fix-links',
+  'prune',
+  'clear-key',
+  'clear-llm',
+  'clear-embedding',
+  'local-only',
+  'cross-workspace',
+  'verbose',
+  'quiet',
+  'check-only',
+  'staged',
+  'wait',
+  'sync',
+  'no-sync',
+  'disable',
+  'enable',
+  'keep-obsidian',
+  'no-obsidian',
+  'register-obsidian',
+]);
+
+export interface ParsedArgs {
   command: string;
   positionals: string[];
   flags: Record<string, string | boolean | string[]>;
 }
 
-function parseCliArgs(argv: string[]): ParsedArgs {
-  const command = argv[0] ?? 'help';
+export function parseCliArgs(argv: string[]): ParsedArgs {
+  let command: string | undefined;
   const positionals: string[] = [];
   const flags: Record<string, string | boolean | string[]> = {};
+  let afterDoubleDash = false;
 
-  for (let i = 1; i < argv.length; i++) {
+  for (let i = 0; i < argv.length; i++) {
     const token = argv[i]!;
-    if (token.startsWith('--')) {
+    if (afterDoubleDash) {
+      if (command === undefined) {
+        command = token;
+      } else {
+        positionals.push(token);
+      }
+      continue;
+    }
+
+    if (token === '--') {
+      afterDoubleDash = true;
+      continue;
+    }
+
+    if (token === '-h') {
+      flags.help = true;
+      continue;
+    }
+
+    if (token.startsWith('--') && token.length > 2) {
       const eq = token.indexOf('=');
       if (eq !== -1) {
         const key = token.slice(2, eq);
         const val = token.slice(eq + 1);
-        appendFlag(flags, key, val);
+        if (BOOLEAN_FLAGS.has(key)) {
+          const lower = val.trim().toLowerCase();
+          if (lower === 'true' || lower === '1') {
+            flags[key] = true;
+          } else if (lower === 'false' || lower === '0') {
+            flags[key] = false;
+          } else {
+            appendFlag(flags, key, val);
+          }
+        } else {
+          appendFlag(flags, key, val);
+        }
       } else {
         const key = token.slice(2);
-        const next = argv[i + 1];
-        if (next && !next.startsWith('--')) {
-          appendFlag(flags, key, next);
-          i++;
-        } else {
+        if (BOOLEAN_FLAGS.has(key)) {
+          // Never consume the next non-'--' token as a value for a boolean flag
           flags[key] = true;
+        } else {
+          const next = argv[i + 1];
+          if (next !== undefined && !next.startsWith('--')) {
+            appendFlag(flags, key, next);
+            i++;
+          } else {
+            flags[key] = true;
+          }
         }
       }
+    } else if (command === undefined) {
+      command = token;
     } else {
       positionals.push(token);
     }
   }
 
-  return { command, positionals, flags };
+  return { command: command ?? 'help', positionals, flags };
 }
 
 function appendFlag(flags: Record<string, string | boolean | string[]>, key: string, val: string): void {
@@ -134,6 +230,41 @@ function getBoolFlag(flags: ParsedArgs['flags'], key: string): boolean {
   return v === true || v === 'true' || v === '1';
 }
 
+function parseNumericFlag(
+  flags: ParsedArgs['flags'],
+  key: string,
+  options?: { min?: number; max?: number; integer?: boolean },
+): number | undefined {
+  const raw = getStringFlag(flags, key);
+  if (raw === undefined) return undefined;
+  const num = Number(raw);
+  if (!Number.isFinite(num)) {
+    throw new Error(`Invalid numeric value for --${key}: "${raw}"`);
+  }
+  const value = options?.integer ? Math.floor(num) : num;
+  if (options?.min !== undefined && value < options.min) {
+    throw new Error(`--${key} must be >= ${options.min} (got ${raw})`);
+  }
+  if (options?.max !== undefined && value > options.max) {
+    throw new Error(`--${key} must be <= ${options.max} (got ${raw})`);
+  }
+  return value;
+}
+
+function parseEnumFlag<T extends string>(
+  flags: ParsedArgs['flags'],
+  key: string,
+  allowed: readonly T[],
+): T | undefined {
+  const raw = getStringFlag(flags, key);
+  if (raw === undefined) return undefined;
+  const normalized = raw.trim().toLowerCase();
+  if (!(allowed as readonly string[]).includes(normalized)) {
+    throw new Error(`Invalid --${key} "${raw}". Allowed: ${allowed.join('|')}`);
+  }
+  return normalized as T;
+}
+
 function printHelp(): void {
   console.log(`Obsidiary — 基于 Obsidian 的跨 Agent 长期记忆基础设施
 
@@ -141,11 +272,11 @@ function printHelp(): void {
   obsidiary <command> [options]
 
 核心命令:
-  init [vaultPath] [--with-git]      初始化纯净 Obsidian Vault 与 6 域图谱配色（默认零 Git 云盘安全，加 --with-git 可选建仓）
+  init [vaultPath] [--with-git]      初始化纯净 Obsidian Vault 与 8 域图谱配色（默认零 Git 云盘安全，加 --with-git 可选建仓）
   vault <create|list|update|remove|sync-obsidian>  管理工作区专属隔离记忆库（1 工作区至多 1 库，默认跟随全局 inherit 并自动同步 Obsidian 列表）
     vault create [dir] [--name <slug>] [--path <vaultDir>] [--mode inherit|host-tier2|local-only] [--dream-mode ...] [--embedding-mode inherit|local-only|off] [--strict-lock]
     vault list                       列出本机所有工作区专属库及健康状态
-    vault update <slug|dir> [--mode inherit|host-tier2|local-only] [--dream-mode ...] [--embedding-mode inherit|local-only|off] [--strict-lock true|false]
+    vault update <slug|dir> [--mode inherit|host-tier2|local-only] [--dream-mode ...] [--embedding-mode inherit|local-only|off] [--strict-lock=true|false]
     vault remove <slug|dir>          解绑工作区专属库并从 Obsidian 列表移除（保留磁盘 Markdown 文件）
     vault sync-obsidian              将全局库与所有工作区专属库幂等同步到本机 Obsidian 仓库列表
   bootstrap [--cwd <dir>]            输出会话热记忆索引（MEMORY.md + 自动路由项目上下文）
@@ -203,9 +334,7 @@ function printHelp(): void {
 }
 
 function getProjectRoot(): string {
-  const thisFile = fileURLToPath(import.meta.url);
-  // works from both dist/cli/index.js and src/cli/index.ts
-  return path.resolve(path.dirname(thisFile), '..', '..');
+  return getObsidiaryProjectRoot();
 }
 
 function printControlPlaneHint(): void {
@@ -215,11 +344,21 @@ function printControlPlaneHint(): void {
   );
 }
 
-async function runDoctor(vaultOverride?: string, asJson = false): Promise<void> {
+async function runDoctor(
+  vaultOverride?: string,
+  asJson = false,
+  boundWorkspaceVault?: WorkspaceVaultBinding,
+): Promise<void> {
   const report = await runDoctorReport({
-    vaultOverride,
+    ...(boundWorkspaceVault
+      ? { config: resolveWorkspaceVaultConfig(boundWorkspaceVault) }
+      : { vaultOverride }),
     projectRoot: getProjectRoot(),
   });
+
+  if (!report.ok) {
+    process.exitCode = 1;
+  }
 
   if (asJson) {
     console.log(JSON.stringify({ ok: report.ok, checks: report.checks }, null, 2));
@@ -263,7 +402,7 @@ export async function runCli(argv: string[]): Promise<void> {
     }
   }
 
-  if (command === 'help' || command === '--help' || command === '-h') {
+  if (command === 'help' || command === '--help' || command === '-h' || getBoolFlag(flags, 'help')) {
     printHelp();
     return;
   }
@@ -394,19 +533,27 @@ export async function runCli(argv: string[]): Promise<void> {
   }
 
   if (command === 'doctor') {
-    await runDoctor(vaultOverride, asJson);
+    await runDoctor(vaultOverride, asJson, boundWorkspaceVault);
     return;
   }
 
   if (command === 'ui') {
     const portStr = getStringFlag(flags, 'port');
-    const requestedPort =
-      portStr !== undefined && Number.isFinite(Number(portStr))
-        ? Math.max(0, Math.min(65535, Math.floor(Number(portStr))))
+    const envPortRaw = process.env.OBSIDIARY_UI_PORT?.trim();
+    const envPortNum = envPortRaw ? Number(envPortRaw) : NaN;
+    const defaultUiPort =
+      Number.isFinite(envPortNum) && envPortNum >= 0 && envPortNum <= 65535
+        ? Math.floor(envPortNum)
         : 4319;
+    const parsedPort = parseNumericFlag(flags, 'port', { min: 0, max: 65535, integer: true });
+    const requestedPort = parsedPort ?? defaultUiPort;
     const noOpen = getBoolFlag(flags, 'no-open');
     const standalone = getBoolFlag(flags, 'standalone');
-    const config = resolveConfig(vaultOverride ? { vaultPath: vaultOverride } : undefined);
+    const config = boundWorkspaceVault
+      ? resolveWorkspaceVaultConfig(boundWorkspaceVault)
+      : vaultOverride
+        ? resolveEffectiveConfigForVaultPath(vaultOverride)
+        : resolveEffectiveConfigForVaultPath(resolveConfig().vaultPath);
 
     const projectRoot = getProjectRoot();
     const localFingerprint = computeUiBuildFingerprint(projectRoot);
@@ -560,11 +707,16 @@ export async function runCli(argv: string[]): Promise<void> {
     }
 
     if (mutated) {
-      const nextFull = { ...existingCfg, embedding: currentEmb };
+      const strictExisting = loadUserConfigStrict();
+      const nextFull = { ...strictExisting, embedding: currentEmb };
       writeUserConfigFile(nextFull);
     }
 
-    const effective = resolveConfig(vaultOverride ? { vaultPath: vaultOverride } : undefined);
+    const effective = boundWorkspaceVault
+      ? resolveWorkspaceVaultConfig(boundWorkspaceVault)
+      : vaultOverride
+        ? resolveEffectiveConfigForVaultPath(vaultOverride)
+        : resolveConfig();
     const sanitized = {
       ...effective.embedding,
       ...(effective.embedding.apiKey ? { apiKey: `***${effective.embedding.apiKey.slice(-4)}` } : {}),
@@ -669,12 +821,17 @@ export async function runCli(argv: string[]): Promise<void> {
     }
 
     if (mutated) {
-      // Rewrite full user config cleanly when clearing llm
-      const nextFull = { ...existingCfg, dream: currentDream };
+      // Rewrite full user config cleanly when clearing llm (refusing to overwrite corrupt config.json)
+      const strictExisting = loadUserConfigStrict();
+      const nextFull = { ...strictExisting, dream: currentDream };
       writeUserConfigFile(nextFull);
     }
 
-    const effective = resolveConfig(vaultOverride ? { vaultPath: vaultOverride } : undefined);
+    const effective = boundWorkspaceVault
+      ? resolveWorkspaceVaultConfig(boundWorkspaceVault)
+      : vaultOverride
+        ? resolveEffectiveConfigForVaultPath(vaultOverride)
+        : resolveConfig();
     const tier = resolveDreamTier(effective);
     const sanitizedLlm = effective.dream.llm
       ? {
@@ -806,15 +963,47 @@ export async function runCli(argv: string[]): Promise<void> {
     }
   }
 
+  const SERVICE_COMMANDS = new Set([
+    'bootstrap',
+    'recall',
+    'read',
+    'save',
+    'update',
+    'merge',
+    'delete',
+    'link',
+    'graph',
+    'log',
+    'dream',
+    'embed',
+    'reindex',
+    'history',
+    'connect',
+  ]);
+  if (!SERVICE_COMMANDS.has(command)) {
+    throw new Error(`Unknown command: ${command}. Run "obsidiary help" for usage.`);
+  }
+
   const config = boundWorkspaceVault
     ? resolveWorkspaceVaultConfig(boundWorkspaceVault)
-    : resolveConfig(vaultOverride ? { vaultPath: vaultOverride } : undefined);
-  const service = new ObsidiaryService(config);
+    : vaultOverride
+      ? resolveEffectiveConfigForVaultPath(vaultOverride)
+      : resolveEffectiveConfigForVaultPath(resolveConfig().vaultPath);
+  const deferDb =
+    command === 'bootstrap' ||
+    command === 'recall' ||
+    command === 'read' ||
+    command === 'graph' ||
+    command === 'history' ||
+    (command === 'connect' && getBoolFlag(flags, 'dry-run'));
+  const service = new ObsidiaryService(config, undefined, {
+    deferDatabaseIfUninitialized: deferDb,
+  });
 
   try {
     switch (command) {
       case 'bootstrap': {
-        const domain = getStringFlag(flags, 'domain') as MemoryDomain | undefined;
+        const domain = parseEnumFlag(flags, 'domain', MEMORY_DOMAINS);
         const cwd = getStringFlag(flags, 'cwd') ?? process.cwd();
         const res = service.bootstrapContext({
           cwd,
@@ -837,19 +1026,19 @@ export async function runCli(argv: string[]): Promise<void> {
 
       case 'recall': {
         const query = positionals.join(' ');
-        const domain = getStringFlag(flags, 'domain') as MemoryDomain | undefined;
+        const domain = parseEnumFlag(flags, 'domain', MEMORY_DOMAINS);
         const project = getStringFlag(flags, 'project');
         const cwd = getStringFlag(flags, 'cwd');
-        const depthStr = getStringFlag(flags, 'depth');
-        const limitStr = getStringFlag(flags, 'limit');
+        const depth = parseNumericFlag(flags, 'depth', { min: 0, max: 2, integer: true }) ?? 1;
+        const limit = parseNumericFlag(flags, 'limit', { min: 1, max: 30, integer: true }) ?? 8;
         const asOf = getStringFlag(flags, 'as-of');
         const res = await service.recall({
           query,
           domain,
           project,
           cwd,
-          depth: depthStr ? Number(depthStr) : 1,
-          limit: limitStr ? Number(limitStr) : 8,
+          depth,
+          limit,
           asOf,
           includeArchived: getBoolFlag(flags, 'include-archived'),
           includePrivate: getBoolFlag(flags, 'include-private'),
@@ -906,24 +1095,35 @@ export async function runCli(argv: string[]): Promise<void> {
         if (!title || !content) {
           throw new Error('Usage: obsidiary save --title "..." --content "..." [--domain tech] [--type fact]');
         }
-        const type = (getStringFlag(flags, 'type') ?? 'fact') as MemoryType;
-        const domain = (getStringFlag(flags, 'domain') ?? 'tech') as MemoryDomain;
-        const visibility = (getStringFlag(flags, 'visibility') ?? 'shared') as MemoryVisibility;
-        const res = service.saveMemory({
-          title,
-          content,
-          type,
-          domain,
-          summary: getStringFlag(flags, 'summary'),
-          project: getStringFlag(flags, 'project'),
-          workspacePaths: getListFlag(flags, 'workspace-path'),
-          tags: getListFlag(flags, 'tags'),
-          anchors: getListFlag(flags, 'anchors'),
-          visibility,
-          pinned: getBoolFlag(flags, 'pinned'),
-          mode: (getStringFlag(flags, 'mode') as 'upsert' | 'create' | 'append' | undefined) ?? 'upsert',
-          sourceAgent: getStringFlag(flags, 'source-agent') ?? 'cli',
-        });
+        const type: MemoryType = parseEnumFlag(flags, 'type', MEMORY_TYPES) ?? 'fact';
+        const domain: MemoryDomain = parseEnumFlag(flags, 'domain', MEMORY_DOMAINS) ?? 'tech';
+        const rawVisibility: MemoryVisibility | undefined = parseEnumFlag(
+          flags,
+          'visibility',
+          MEMORY_VISIBILITIES,
+        );
+        // Validate --status if supplied so typos never slip through silently
+        parseEnumFlag(flags, 'status', MEMORY_STATUSES);
+        const mode: SaveMemoryMode = parseEnumFlag(flags, 'mode', SAVE_MEMORY_MODES) ?? 'upsert';
+        const pinned = flags.pinned !== undefined ? getBoolFlag(flags, 'pinned') : undefined;
+        const res = service.saveMemory(
+          {
+            title,
+            content,
+            type,
+            domain,
+            summary: getStringFlag(flags, 'summary'),
+            project: getStringFlag(flags, 'project'),
+            workspacePaths: getListFlag(flags, 'workspace-path'),
+            tags: getListFlag(flags, 'tags'),
+            anchors: getListFlag(flags, 'anchors'),
+            visibility: rawVisibility,
+            pinned,
+            mode,
+            sourceAgent: getStringFlag(flags, 'source-agent') ?? 'cli',
+          },
+          { includePrivate: getBoolFlag(flags, 'include-private') },
+        );
         console.log(asJson ? JSON.stringify(res, null, 2) : `[${res.action}] ${res.title} -> ${res.relPath} (${res.uri})`);
         break;
       }
@@ -931,18 +1131,29 @@ export async function runCli(argv: string[]): Promise<void> {
       case 'update': {
         const target = positionals[0] ?? getStringFlag(flags, 'target');
         if (!target) throw new Error('Usage: obsidiary update <target> [--superseded-by <new>] [--status ...]');
-        const res = service.updateMemory({
-          target,
-          title: getStringFlag(flags, 'title'),
-          content: getStringFlag(flags, 'content'),
-          summary: getStringFlag(flags, 'summary'),
-          status: getStringFlag(flags, 'status') as 'active' | 'draft' | 'superseded' | 'archived' | undefined,
-          visibility: getStringFlag(flags, 'visibility') as MemoryVisibility | undefined,
-          supersededBy: getStringFlag(flags, 'superseded-by'),
-          validUntil: getStringFlag(flags, 'valid-until'),
-          verified: getBoolFlag(flags, 'verified'),
-          sourceAgent: getStringFlag(flags, 'source-agent') ?? 'cli',
-        });
+        const status: MemoryStatus | undefined = parseEnumFlag(flags, 'status', MEMORY_STATUSES);
+        const visibility: MemoryVisibility | undefined = parseEnumFlag(
+          flags,
+          'visibility',
+          MEMORY_VISIBILITIES,
+        );
+        const pinned = flags.pinned !== undefined ? getBoolFlag(flags, 'pinned') : undefined;
+        const res = service.updateMemory(
+          {
+            target,
+            title: getStringFlag(flags, 'title'),
+            content: getStringFlag(flags, 'content'),
+            summary: getStringFlag(flags, 'summary'),
+            status,
+            visibility,
+            ...(pinned !== undefined ? { pinned } : {}),
+            supersededBy: getStringFlag(flags, 'superseded-by'),
+            validUntil: getStringFlag(flags, 'valid-until'),
+            verified: getBoolFlag(flags, 'verified'),
+            sourceAgent: getStringFlag(flags, 'source-agent') ?? 'cli',
+          },
+          { includePrivate: getBoolFlag(flags, 'include-private') },
+        );
         console.log(asJson ? JSON.stringify(res, null, 2) : `Updated ${res.title} -> status=${res.status} (${res.uri})`);
         break;
       }
@@ -990,13 +1201,16 @@ export async function runCli(argv: string[]): Promise<void> {
         const from = positionals[0];
         const to = positionals[1];
         if (!from || !to) throw new Error('Usage: obsidiary link <from> <to> [--type related] [--remove]');
-        const relationType = (getStringFlag(flags, 'type') ?? 'related') as RelationType;
-        const res = service.linkMemories({
-          from,
-          to,
-          relationType,
-          action: getBoolFlag(flags, 'remove') ? 'remove' : 'add',
-        });
+        const relationType: RelationType = parseEnumFlag(flags, 'type', RELATION_TYPES) ?? 'related';
+        const res = service.linkMemories(
+          {
+            from,
+            to,
+            relationType,
+            action: getBoolFlag(flags, 'remove') ? 'remove' : 'add',
+          },
+          { includePrivate: getBoolFlag(flags, 'include-private') },
+        );
         console.log(
           asJson
             ? JSON.stringify(res, null, 2)
@@ -1007,8 +1221,8 @@ export async function runCli(argv: string[]): Promise<void> {
 
       case 'graph': {
         const center = positionals[0];
-        const depth = Number(getStringFlag(flags, 'depth') ?? '2');
-        const domain = getStringFlag(flags, 'domain') as MemoryDomain | undefined;
+        const depth = parseNumericFlag(flags, 'depth', { min: 1, max: 3, integer: true }) ?? 2;
+        const domain = parseEnumFlag(flags, 'domain', MEMORY_DOMAINS);
         const res = service.inspectGraph({
           center,
           depth,
@@ -1037,7 +1251,7 @@ export async function runCli(argv: string[]): Promise<void> {
         if (!content) throw new Error('Usage: obsidiary log "<content>" [--domain work]');
         const res = service.appendDailyLog({
           content,
-          domain: getStringFlag(flags, 'domain') as MemoryDomain | undefined,
+          domain: parseEnumFlag(flags, 'domain', MEMORY_DOMAINS),
           tags: getListFlag(flags, 'tags'),
           sourceAgent: getStringFlag(flags, 'source-agent') ?? 'cli',
         });
@@ -1068,18 +1282,18 @@ export async function runCli(argv: string[]): Promise<void> {
           break;
         }
 
-        const minHoursStr = getStringFlag(flags, 'min-hours');
-        const minChangedStr = getStringFlag(flags, 'min-changed');
-        const minDailyStr = getStringFlag(flags, 'min-daily');
-        const throttleStr = getStringFlag(flags, 'scan-throttle');
-        const maxItemsStr = getStringFlag(flags, 'max-items');
+        const minHours = parseNumericFlag(flags, 'min-hours', { min: 0 });
+        const minChanged = parseNumericFlag(flags, 'min-changed', { min: 0, integer: true });
+        const minDaily = parseNumericFlag(flags, 'min-daily', { min: 0, integer: true });
+        const throttle = parseNumericFlag(flags, 'scan-throttle', { min: 0 });
+        const maxItems = parseNumericFlag(flags, 'max-items', { min: 1, integer: true });
 
         if (getBoolFlag(flags, 'check-gate')) {
           const gate = service.checkDreamGate({
-            ...(minHoursStr ? { minHours: Number(minHoursStr) } : {}),
-            ...(minChangedStr ? { minChangedNotes: Number(minChangedStr) } : {}),
-            ...(minDailyStr ? { minPendingDaily: Number(minDailyStr) } : {}),
-            ...(throttleStr ? { scanThrottleMinutes: Number(throttleStr) } : {}),
+            ...(minHours !== undefined ? { minHours } : {}),
+            ...(minChanged !== undefined ? { minChangedNotes: minChanged } : {}),
+            ...(minDaily !== undefined ? { minPendingDaily: minDaily } : {}),
+            ...(throttle !== undefined ? { scanThrottleMinutes: throttle } : {}),
           });
           if (asJson) {
             console.log(JSON.stringify(gate, null, 2));
@@ -1093,22 +1307,23 @@ export async function runCli(argv: string[]): Promise<void> {
         const applySafe = getBoolFlag(flags, 'apply-safe');
         const respectGate = getBoolFlag(flags, 'gate');
         const scopeFlag = getStringFlag(flags, 'scope') as 'incremental' | 'full' | undefined;
-        const autoForget = flags['no-auto-forget'] ? false : undefined;
-        const dailyExpireStr = getStringFlag(flags, 'daily-expire-days');
-        const dormantExpireStr = getStringFlag(flags, 'dormant-expire-days');
+        const autoForget = getBoolFlag(flags, 'no-auto-forget') ? false : undefined;
+        const staleDays = parseNumericFlag(flags, 'stale-days', { min: 0, integer: true }) ?? 30;
+        const dailyExpire = parseNumericFlag(flags, 'daily-expire-days', { min: 0, integer: true });
+        const dormantExpire = parseNumericFlag(flags, 'dormant-expire-days', { min: 0, integer: true });
         const report = service.dream({
           applySafe,
           autoForget,
           respectGate,
           ...(scopeFlag ? { scope: scopeFlag } : getBoolFlag(flags, 'full') ? { scope: 'full' } : {}),
-          ...(minHoursStr ? { minHours: Number(minHoursStr) } : {}),
-          ...(minChangedStr ? { minChangedNotes: Number(minChangedStr) } : {}),
-          ...(minDailyStr ? { minPendingDaily: Number(minDailyStr) } : {}),
-          ...(throttleStr ? { scanThrottleMinutes: Number(throttleStr) } : {}),
-          ...(maxItemsStr ? { maxItemsPerCategory: Number(maxItemsStr) } : {}),
-          staleDaysThreshold: Number(getStringFlag(flags, 'stale-days') ?? '30'),
-          ...(dailyExpireStr ? { dailyExpireDays: Number(dailyExpireStr) } : {}),
-          ...(dormantExpireStr ? { dormantExpireDays: Number(dormantExpireStr) } : {}),
+          ...(minHours !== undefined ? { minHours } : {}),
+          ...(minChanged !== undefined ? { minChangedNotes: minChanged } : {}),
+          ...(minDaily !== undefined ? { minPendingDaily: minDaily } : {}),
+          ...(throttle !== undefined ? { scanThrottleMinutes: throttle } : {}),
+          ...(maxItems !== undefined ? { maxItemsPerCategory: maxItems } : {}),
+          staleDaysThreshold: staleDays,
+          ...(dailyExpire !== undefined ? { dailyExpireDays: dailyExpire } : {}),
+          ...(dormantExpire !== undefined ? { dormantExpireDays: dormantExpire } : {}),
         });
         if (asJson) {
           console.log(JSON.stringify(report, null, 2));
@@ -1204,7 +1419,7 @@ export async function runCli(argv: string[]): Promise<void> {
           break;
         }
         const relPath = positionals[0];
-        const limit = Number(getStringFlag(flags, 'limit') ?? '20');
+        const limit = parseNumericFlag(flags, 'limit', { min: 1, max: 200, integer: true }) ?? 20;
         const list = service.listHistoryRevisions({
           relPath,
           limit,
@@ -1313,6 +1528,6 @@ export async function runCli(argv: string[]): Promise<void> {
         throw new Error(`Unknown command: ${command}. Run "obsidiary help" for usage.`);
     }
   } finally {
-    service.close();
+    await service.closeAsync();
   }
 }

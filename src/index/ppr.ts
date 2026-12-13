@@ -36,9 +36,12 @@ export function runPersonalizedPageRank(params: {
   iterations?: number;
   maxHops?: number;
 }): PprResult {
-  const alpha = params.alpha ?? 0.35;
-  const maxHops = Math.max(0, Math.min(3, params.maxHops ?? 2));
-  const iterations = params.iterations ?? (maxHops === 1 ? 6 : 14);
+  const rawAlpha = params.alpha ?? 0.35;
+  const alpha = Number.isFinite(rawAlpha) ? Math.max(0.01, Math.min(1, rawAlpha)) : 0.35;
+  const rawMaxHops = params.maxHops ?? 2;
+  const maxHops = Number.isFinite(rawMaxHops) ? Math.max(0, Math.min(3, Math.floor(rawMaxHops))) : 2;
+  const rawIterations = params.iterations ?? (maxHops === 1 ? 6 : 14);
+  const iterations = Number.isFinite(rawIterations) ? Math.max(1, Math.min(50, Math.floor(rawIterations))) : 6;
 
   const scores = new Map<string, number>();
   const provenance = new Map<string, { fromId: string; relationType: RelationType; weight: number }[]>();
@@ -50,13 +53,13 @@ export function runPersonalizedPageRank(params: {
   // Normalize seed distribution p0
   let seedSum = 0;
   for (const v of params.seeds.values()) {
-    if (v > 0) seedSum += v;
+    if (Number.isFinite(v) && v > 0) seedSum += v;
   }
-  if (seedSum <= 0) return { scores, provenance };
+  if (!Number.isFinite(seedSum) || seedSum <= 0) return { scores, provenance };
 
   const p0 = new Map<string, number>();
   for (const [id, v] of params.seeds.entries()) {
-    if (v > 0) p0.set(id, v / seedSum);
+    if (Number.isFinite(v) && v > 0) p0.set(id, v / seedSum);
   }
 
   // Build weighted bidirectional adjacency list (forward stronger than reverse backlink)
@@ -149,23 +152,34 @@ export function runPersonalizedPageRank(params: {
 
   // Compute explainable provenance from higher-ranked neighbors/seeds
   for (const [node, rVal] of rank.entries()) {
-    if (rVal <= 0.0001) continue;
+    if (!Number.isFinite(rVal) || rVal <= 0.0001) continue;
     scores.set(node, rVal);
   }
 
   for (const [src, srcRank] of rank.entries()) {
+    if (!Number.isFinite(srcRank) || srcRank <= 0) continue;
     const neighbors = adj.get(src);
-    if (!neighbors) continue;
+    const totalOut = outWeightSum.get(src) ?? 0;
+    if (!neighbors || totalOut <= 0) continue;
     for (const n of neighbors) {
       if (!scores.has(n.to)) continue;
       if (p0.has(n.to) && !p0.has(src)) continue; // keep seed->target provenance crisp
-      const contrib = srcRank * n.weight;
+      const contrib = srcRank * (n.weight / totalOut);
+      if (!Number.isFinite(contrib) || contrib <= 0) continue;
       let list = provenance.get(n.to);
       if (!list) {
         list = [];
         provenance.set(n.to, list);
       }
-      list.push({ fromId: src, relationType: n.relationType, weight: contrib });
+      const existing = list.find((item) => item.fromId === src);
+      if (existing) {
+        if (contrib > existing.weight) {
+          existing.weight = contrib;
+          existing.relationType = n.relationType;
+        }
+      } else {
+        list.push({ fromId: src, relationType: n.relationType, weight: contrib });
+      }
     }
   }
 

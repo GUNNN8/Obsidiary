@@ -17,6 +17,8 @@ test('MCP stdio server end-to-end protocol round-trip and privacy enforcement', 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'obsidiary-mcp-e2e-'));
   const vaultPath = path.join(dir, 'vault');
   const configPath = path.join(dir, 'config.json');
+  const prevConfigPath = process.env.OBSIDIARY_CONFIG_PATH;
+  process.env.OBSIDIARY_CONFIG_PATH = configPath;
   const config = resolveConfig({ vaultPath, gitAutoSnapshot: false, syncDshAgentsMd: false });
   const initSvc = new ObsidiaryService(config);
   initSvc.initVault({ initGit: false });
@@ -77,6 +79,41 @@ test('MCP stdio server end-to-end protocol round-trip and privacy enforcement', 
     const htmlContent = (readUi.contents[0] as { text?: string } | undefined)?.text ?? '';
     assert.ok(htmlContent.includes('<!doctype html>') && htmlContent.includes('Obsidiary Control Plane'));
 
+    // C3: ui://obsidiary/control-plane.html embeds per-session appToken (never web CSRF) and gates obsidiary_app_action
+    const appTokenMatch = /<meta\s+name="obsidiary-app-token"\s+content="([^"]+)"\s*\/?>/i.exec(htmlContent);
+    assert.ok(
+      appTokenMatch && appTokenMatch[1]!.length >= 24,
+      'Expected per-session obsidiary-app-token meta tag in MCP App HTML',
+    );
+    const appToken = appTokenMatch[1]!;
+    assert.equal(/<meta\s+name="obsidiary-csrf"\b/i.test(htmlContent), false);
+
+    const missingTokenRes = (await client.callTool({
+      name: 'obsidiary_app_action',
+      arguments: { action: 'get_dashboard_state', params: {} },
+    })) as { isError?: boolean; content: { text: string }[] };
+    assert.equal(missingTokenRes.isError, true);
+    assert.ok(missingTokenRes.content[0]!.text.includes('[FORBIDDEN]'));
+
+    const wrongTokenRes = (await client.callTool({
+      name: 'obsidiary_app_action',
+      arguments: { action: 'get_dashboard_state', params: {}, appToken: 'invalid-session-token' },
+    })) as { isError?: boolean; content: { text: string }[] };
+    assert.equal(wrongTokenRes.isError, true);
+    assert.ok(wrongTokenRes.content[0]!.text.includes('[FORBIDDEN]'));
+
+    const validAppActionRes = (await client.callTool({
+      name: 'obsidiary_app_action',
+      arguments: { action: 'get_dashboard_state', params: {}, appToken },
+    })) as { isError?: boolean; content: { text: string }[] };
+    assert.notEqual(validAppActionRes.isError, true);
+    const appState = JSON.parse(validAppActionRes.content[0]!.text) as {
+      surface?: string;
+      vaultInitialized?: boolean;
+    };
+    assert.equal(appState.surface, 'mcp-app');
+    assert.equal(appState.vaultInitialized, true);
+
     // Save a shared memory + a private memory
     const saved = parseToolJson(
       await client.callTool({
@@ -93,16 +130,113 @@ test('MCP stdio server end-to-end protocol round-trip and privacy enforcement', 
     );
     assert.equal(saved.action, 'created');
 
-    await client.callTool({
+    const privSaved = parseToolJson(
+      await client.callTool({
+        name: 'memory_save',
+        arguments: {
+          title: '私密体检报告',
+          content: 'SECRET-HEALTH-TOKEN-5544',
+          type: 'fact',
+          domain: 'life',
+          visibility: 'private',
+        },
+      }),
+    );
+    assert.equal(privSaved.action, 'created');
+
+    // C2: memory_save, memory_update, memory_link, and SQL wildcard targets cannot declassify/mutate/read private notes
+    const privOverwriteAttempt = (await client.callTool({
       name: 'memory_save',
       arguments: {
         title: '私密体检报告',
-        content: 'SECRET-HEALTH-TOKEN-5544',
+        content: 'Attempted declassification via upsert',
         type: 'fact',
         domain: 'life',
-        visibility: 'private',
+        visibility: 'shared',
+        mode: 'upsert',
       },
-    });
+    })) as { isError?: boolean; content: { text: string }[] };
+    assert.equal(privOverwriteAttempt.isError, true);
+
+    const privUpdateDeclassify = (await client.callTool({
+      name: 'memory_update',
+      arguments: {
+        target: privSaved.id as string,
+        visibility: 'shared',
+      },
+    })) as { isError?: boolean; content: { text: string }[] };
+    assert.equal(privUpdateDeclassify.isError, true);
+
+    const privFindOracle = (await client.callTool({
+      name: 'memory_update',
+      arguments: {
+        target: privSaved.id as string,
+        find_text: 'SECRET-HEALTH-TOKEN-5544',
+        replace_text: 'LEAKED',
+      },
+    })) as { isError?: boolean; content: { text: string }[] };
+    assert.equal(privFindOracle.isError, true);
+    assert.equal(
+      privFindOracle.content[0]!.text.includes('find_text matched'),
+      false,
+      'Private refusal must happen before find_text inspection',
+    );
+
+    const privLinkToAttempt = (await client.callTool({
+      name: 'memory_link',
+      arguments: {
+        from: saved.id as string,
+        to: privSaved.id as string,
+        relation_type: 'related',
+      },
+    })) as { isError?: boolean; content: { text: string }[] };
+    assert.equal(privLinkToAttempt.isError, true);
+    assert.equal(
+      privLinkToAttempt.content[0]!.text.includes('私密体检报告'),
+      false,
+      'memory_link refusal must not leak private note title',
+    );
+
+    const privLinkFromAttempt = (await client.callTool({
+      name: 'memory_link',
+      arguments: {
+        from: privSaved.id as string,
+        to: saved.id as string,
+        relation_type: 'related',
+      },
+    })) as { isError?: boolean; content: { text: string }[] };
+    assert.equal(privLinkFromAttempt.isError, true);
+
+    // SQL wildcard `%` cannot blind-enumerate or declassify private notes
+    const wildcardRead = parseToolJson(
+      await client.callTool({
+        name: 'memory_read',
+        arguments: { targets: ['%', '私密%'] },
+      }),
+    ) as { found: unknown[]; missing: string[]; blockedPrivate: string[] };
+    assert.equal(wildcardRead.found.length, 0);
+    assert.equal(wildcardRead.blockedPrivate.length, 0);
+    assert.deepEqual(wildcardRead.missing, ['%', '私密%']);
+
+    const wildcardUpdate = (await client.callTool({
+      name: 'memory_update',
+      arguments: { target: '%', visibility: 'shared' },
+    })) as { isError?: boolean };
+    assert.equal(wildcardUpdate.isError, true);
+
+    const wildcardLink = parseToolJson(
+      await client.callTool({
+        name: 'memory_link',
+        arguments: { from: saved.id as string, to: '%', relation_type: 'related' },
+      }),
+    ) as { toResolvedId: string | null; toTarget: string };
+    assert.equal(wildcardLink.toResolvedId, null);
+    assert.equal(wildcardLink.toTarget.includes('私密体检报告'), false);
+
+    // Verify private file on disk remained completely intact & private
+    const privDiskRaw = fs.readFileSync(path.join(vaultPath, privSaved.relPath as string), 'utf8');
+    assert.ok(privDiskRaw.includes('visibility: private'));
+    assert.ok(privDiskRaw.includes('SECRET-HEALTH-TOKEN-5544'));
 
     // Recall shared memory works
     const recalled = parseToolJson(
@@ -198,6 +332,8 @@ test('MCP stdio server end-to-end protocol round-trip and privacy enforcement', 
     assert.equal(afterDeleteRecall.hits.length, 0);
   } finally {
     await client.close();
+    if (prevConfigPath === undefined) delete process.env.OBSIDIARY_CONFIG_PATH;
+    else process.env.OBSIDIARY_CONFIG_PATH = prevConfigPath;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

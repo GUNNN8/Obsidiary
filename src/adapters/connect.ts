@@ -87,6 +87,8 @@ export interface ConnectEnvironment {
   dshBundleDir?: string;
   nodeBin?: string;
   runDshPluginCommand?: DshPluginCommandRunner;
+  /** Set true when invoked from inside a live DSH Web process to refuse blocking spawnSync & in-process self-mutation. */
+  insideDshWeb?: boolean;
 }
 
 export interface ClientAdapterContext {
@@ -341,6 +343,15 @@ export function buildWin32DshPluginCommandLine(params: {
   return `"dsh plugin --profile ${params.profile} ${params.action} "${params.target}""`;
 }
 
+function isInsideRunningDshWeb(env?: Pick<ConnectEnvironment, 'insideDshWeb'>): boolean {
+  if (env?.insideDshWeb) return true;
+  if (process.env.OBSIDIARY_INSIDE_DSH_WEB === '1') return true;
+  if (process.env.DSH_PROFILE?.trim().toLowerCase() === 'web') return true;
+  const entry = toForwardSlash(process.argv[1] ?? '').toLowerCase();
+  if (entry.includes('/profiles/web/') && entry.includes('dsh')) return true;
+  return false;
+}
+
 function runDefaultDshPluginCommand(params: {
   profile: string;
   action: 'add' | 'remove';
@@ -350,6 +361,13 @@ function runDefaultDshPluginCommand(params: {
   try {
     if (!isValidDshProfileName(params.profile)) {
       return { ok: false, error: `Invalid DSH profile name: ${params.profile}` };
+    }
+    if (params.profile === 'web' && isInsideRunningDshWeb()) {
+      return {
+        ok: false,
+        error:
+          'Refused to mutate the active DSH "web" profile in-process; stop DSH Web and run from an external terminal.',
+      };
     }
     const childEnv = { ...process.env, DSH_HOME: params.dshHome };
     const args = ['plugin', '--profile', params.profile, params.action, params.target];
@@ -408,7 +426,27 @@ function removeDirSafe(dirPath: string): void {
   fs.rmSync(dirPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }
 
-function upsertFencedBlock(existing: string, startMarker: string, endMarker: string, block: string): string {
+function hasYamlContentLines(text: string): boolean {
+  return text.split(/\r?\n/).some((line) => {
+    const t = line.trim();
+    return t.length > 0 && !t.startsWith('#') && t !== '---';
+  });
+}
+
+function stripFencedSection(text: string, startMarker: string, endMarker: string): string {
+  const s = text.indexOf(startMarker);
+  const e = text.indexOf(endMarker);
+  if (s === -1 || e === -1 || e < s) return text;
+  return `${text.slice(0, s)}\n${text.slice(e + endMarker.length)}`;
+}
+
+function upsertFencedBlock(
+  existing: string,
+  startMarker: string,
+  endMarker: string,
+  block: string,
+  options?: { yamlList?: boolean },
+): string {
   const s = existing.indexOf(startMarker);
   const e = existing.indexOf(endMarker);
   if (s !== -1 && e !== -1 && e > s) {
@@ -416,6 +454,32 @@ function upsertFencedBlock(existing: string, startMarker: string, endMarker: str
     const after = existing.slice(e + endMarker.length).trimStart();
     return `${[before, block, after].filter(Boolean).join('\n\n')}\n`;
   }
+
+  if (options?.yamlList) {
+    const lines = existing.split(/\r?\n/);
+    const contentIndices: number[] = [];
+    for (let i = 0; i < lines.length; i++) {
+      const t = lines[i]!.trim();
+      if (t.length > 0 && !t.startsWith('#') && t !== '---') {
+        contentIndices.push(i);
+      }
+    }
+    if (contentIndices.length === 0) {
+      const trimmed = existing.trimEnd();
+      return trimmed ? `${trimmed}\n\n${block}\n` : `${block}\n`;
+    }
+    if (
+      contentIndices.length === 1 &&
+      /^\s*\[\s*\]\s*(?:#.*)?$/.test(lines[contentIndices[0]!]!)
+    ) {
+      const idx = contentIndices[0]!;
+      const before = lines.slice(0, idx).join('\n').trimEnd();
+      const after = lines.slice(idx + 1).join('\n').trimStart();
+      return `${[before, block, after].filter(Boolean).join('\n\n')}\n`;
+    }
+    return `${existing.trimEnd()}\n\n${block}\n`;
+  }
+
   const trimmed = existing.trim();
   if (!trimmed || trimmed === '[]') {
     return `${block}\n`;
@@ -423,7 +487,13 @@ function upsertFencedBlock(existing: string, startMarker: string, endMarker: str
   return `${existing.trimEnd()}\n\n${block}\n`;
 }
 
-function removeFencedBlock(filePath: string, startMarker: string, endMarker: string, dryRun: boolean): boolean {
+function removeFencedBlock(
+  filePath: string,
+  startMarker: string,
+  endMarker: string,
+  dryRun: boolean,
+  options?: { yamlList?: boolean },
+): boolean {
   if (!fs.existsSync(filePath)) return false;
   const existing = fs.readFileSync(filePath, 'utf8');
   const s = existing.indexOf(startMarker);
@@ -433,7 +503,11 @@ function removeFencedBlock(filePath: string, startMarker: string, endMarker: str
     const before = existing.slice(0, s).trimEnd();
     const after = existing.slice(e + endMarker.length).trimStart();
     const next = [before, after].filter(Boolean).join('\n\n');
-    atomicWriteFileSync(filePath, next ? `${next}\n` : '');
+    if (options?.yamlList && !hasYamlContentLines(next)) {
+      atomicWriteFileSync(filePath, next ? `${next}\n[]\n` : '[]\n');
+    } else {
+      atomicWriteFileSync(filePath, next ? `${next}\n` : '');
+    }
   }
   return true;
 }
@@ -470,17 +544,58 @@ function hasObsidiaryMcpInJson(filePath: string): boolean {
   return Boolean(servers && typeof servers === 'object' && !Array.isArray(servers) && 'obsidiary' in servers);
 }
 
+function isObsidiaryHookCommandItem(hookItem: unknown, scriptMarker: string): boolean {
+  return Boolean(
+    hookItem &&
+      typeof hookItem === 'object' &&
+      !Array.isArray(hookItem) &&
+      typeof (hookItem as Record<string, unknown>).command === 'string' &&
+      String((hookItem as Record<string, unknown>).command).includes(scriptMarker),
+  );
+}
+
+/**
+ * Non-destructively strips ONLY Obsidiary command items from each matcher group's `hooks` array.
+ * Preserves all user-defined hooks in the same matcher group and removes a group ONLY when
+ * its `hooks` array becomes empty after removing Obsidiary items.
+ */
+function stripObsidiaryFromMatcherGroups(
+  groups: unknown[],
+  scriptMarker: string,
+): { nextGroups: unknown[]; changed: boolean } {
+  let changed = false;
+  const nextGroups: unknown[] = [];
+
+  for (const entry of groups) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      nextGroups.push(entry);
+      continue;
+    }
+    const rec = entry as Record<string, unknown>;
+    if (!Array.isArray(rec.hooks)) {
+      nextGroups.push(entry);
+      continue;
+    }
+    const prevHooks = rec.hooks;
+    const filteredHooks = prevHooks.filter((h) => !isObsidiaryHookCommandItem(h, scriptMarker));
+    if (filteredHooks.length === prevHooks.length) {
+      nextGroups.push(entry);
+      continue;
+    }
+    changed = true;
+    if (filteredHooks.length > 0) {
+      nextGroups.push({ ...rec, hooks: filteredHooks });
+    }
+  }
+
+  return { nextGroups, changed };
+}
+
 function isObsidiaryClaudeHookEntry(entry: unknown): boolean {
-  if (!entry || typeof entry !== 'object') return false;
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
   const rec = entry as Record<string, unknown>;
   const hooks = Array.isArray(rec.hooks) ? rec.hooks : [];
-  return hooks.some(
-    (h) =>
-      h &&
-      typeof h === 'object' &&
-      typeof (h as Record<string, unknown>).command === 'string' &&
-      String((h as Record<string, unknown>).command).includes('hook-claude-code.js'),
-  );
+  return hooks.some((h) => isObsidiaryHookCommandItem(h, 'hook-claude-code.js'));
 }
 
 function claudeHooksStatus(settingsPath: string): {
@@ -532,9 +647,13 @@ function upsertClaudeSettingsHooks(
   ];
 
   for (const spec of specs) {
-    const existingList = Array.isArray(hooksObj[spec.eventName])
-      ? (hooksObj[spec.eventName] as unknown[]).filter((e) => !isObsidiaryClaudeHookEntry(e))
+    const rawList = Array.isArray(hooksObj[spec.eventName])
+      ? (hooksObj[spec.eventName] as unknown[])
       : [];
+    const { nextGroups: existingList } = stripObsidiaryFromMatcherGroups(
+      rawList,
+      'hook-claude-code.js',
+    );
     existingList.push({
       matcher: '',
       hooks: [
@@ -572,8 +691,11 @@ function removeClaudeSettingsHooks(settingsPath: string, dryRun: boolean): boole
   for (const eventName of ['SessionStart', 'UserPromptSubmit', 'Stop']) {
     if (!Array.isArray(hooksObj[eventName])) continue;
     const prev = hooksObj[eventName] as unknown[];
-    const next = prev.filter((e) => !isObsidiaryClaudeHookEntry(e));
-    if (next.length !== prev.length) {
+    const { nextGroups: next, changed: eventChanged } = stripObsidiaryFromMatcherGroups(
+      prev,
+      'hook-claude-code.js',
+    );
+    if (eventChanged) {
       changed = true;
       if (next.length > 0) {
         hooksObj[eventName] = next;
@@ -595,16 +717,10 @@ function removeClaudeSettingsHooks(settingsPath: string, dryRun: boolean): boole
 }
 
 function isObsidiaryCodexHookEntry(entry: unknown): boolean {
-  if (!entry || typeof entry !== 'object') return false;
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
   const rec = entry as Record<string, unknown>;
   const hooks = Array.isArray(rec.hooks) ? rec.hooks : [];
-  return hooks.some(
-    (h) =>
-      h &&
-      typeof h === 'object' &&
-      typeof (h as Record<string, unknown>).command === 'string' &&
-      String((h as Record<string, unknown>).command).includes('hook-codex.js'),
-  );
+  return hooks.some((h) => isObsidiaryHookCommandItem(h, 'hook-codex.js'));
 }
 
 function codexHooksStatus(hooksPath: string): {
@@ -663,9 +779,13 @@ function upsertCodexHooksJson(
   ];
 
   for (const spec of specs) {
-    const existingList = Array.isArray(hooksObj[spec.eventName])
-      ? (hooksObj[spec.eventName] as unknown[]).filter((e) => !isObsidiaryCodexHookEntry(e))
+    const rawList = Array.isArray(hooksObj[spec.eventName])
+      ? (hooksObj[spec.eventName] as unknown[])
       : [];
+    const { nextGroups: existingList } = stripObsidiaryFromMatcherGroups(
+      rawList,
+      'hook-codex.js',
+    );
     const group: Record<string, unknown> = {
       ...(spec.matcher !== undefined ? { matcher: spec.matcher } : {}),
       hooks: [
@@ -704,8 +824,11 @@ function removeCodexHooksJson(hooksPath: string, dryRun: boolean): boolean {
   for (const eventName of ['SessionStart', 'UserPromptSubmit', 'Stop']) {
     if (!Array.isArray(hooksObj[eventName])) continue;
     const prev = hooksObj[eventName] as unknown[];
-    const next = prev.filter((e) => !isObsidiaryCodexHookEntry(e));
-    if (next.length !== prev.length) {
+    const { nextGroups: next, changed: eventChanged } = stripObsidiaryFromMatcherGroups(
+      prev,
+      'hook-codex.js',
+    );
+    if (eventChanged) {
       changed = true;
       if (next.length > 0) {
         hooksObj[eventName] = next;
@@ -952,11 +1075,23 @@ const dshAdapter: ClientAdapter = {
     };
   },
   connect({ config, env, dryRun }) {
+    const bundleDir = getDshBundleDir(env);
+    const bundleDirFwd = toForwardSlash(bundleDir);
+    if (isInsideRunningDshWeb(env)) {
+      return {
+        target: 'dsh',
+        status: 'skipped',
+        files: [],
+        backups: [],
+        notes: [
+          `Skipped modifying DeepSeek Harness from inside a running DSH Web process to avoid blocking the event loop or mutating the active web profile's node_modules. Stop DSH Web and run manually from an external terminal: obsidiary connect --target dsh (or: dsh plugin --profile web add "${bundleDirFwd}")`,
+        ],
+      };
+    }
+
     const cordisPatchPath = path.join(env.dshHome, 'cordis.patch.yml');
     const dshAgentsPath = path.join(env.dshHome, 'AGENTS.md');
     const sharedSkillPath = path.join(getSharedAgentsSkillDir(env), 'SKILL.md');
-    const bundleDir = getDshBundleDir(env);
-    const bundleDirFwd = toForwardSlash(bundleDir);
     const runner = env.runDshPluginCommand ?? runDefaultDshPluginCommand;
     const backups: string[] = [];
     const files: string[] = [toForwardSlash(cordisPatchPath), toForwardSlash(sharedSkillPath)];
@@ -972,7 +1107,10 @@ const dshAdapter: ClientAdapter = {
     });
     const hasFence =
       existingCordis.includes(DSH_CORDIS_FENCE_START) && existingCordis.includes(DSH_CORDIS_FENCE_END);
-    const hasUnmanagedId = !hasFence && /id:\s*['"]?obsidiary-mcp['"]?/.test(existingCordis);
+    const outsideCordisFence = hasFence
+      ? stripFencedSection(existingCordis, DSH_CORDIS_FENCE_START, DSH_CORDIS_FENCE_END)
+      : existingCordis;
+    const hasUnmanagedId = /^\s*(?:-\s*)?id:\s*['"]?obsidiary-mcp['"]?/m.test(outsideCordisFence);
 
     if (!hasUnmanagedId) {
       const bak = backupFileIfExists(cordisPatchPath, dryRun);
@@ -982,6 +1120,7 @@ const dshAdapter: ClientAdapter = {
         DSH_CORDIS_FENCE_START,
         DSH_CORDIS_FENCE_END,
         cordisBlock,
+        { yamlList: true },
       );
       if (!dryRun) {
         atomicWriteFileSync(cordisPatchPath, nextCordis);
@@ -1057,6 +1196,18 @@ const dshAdapter: ClientAdapter = {
     };
   },
   disconnect(env, dryRun) {
+    if (isInsideRunningDshWeb(env)) {
+      return {
+        target: 'dsh',
+        status: 'skipped',
+        files: [],
+        backups: [],
+        notes: [
+          `Skipped disconnecting DeepSeek Harness from inside a running DSH Web process to avoid blocking the event loop or mutating the active web profile's node_modules. Stop DSH Web and run manually from an external terminal: obsidiary disconnect --target dsh (or: dsh plugin --profile web remove ${DSH_BUNDLE_NAME})`,
+        ],
+      };
+    }
+
     const cordisPath = path.join(env.dshHome, 'cordis.patch.yml');
     const agentsPath = path.join(env.dshHome, 'AGENTS.md');
     const sharedSkillDir = getSharedAgentsSkillDir(env);
@@ -1097,7 +1248,7 @@ const dshAdapter: ClientAdapter = {
     if (fs.existsSync(cordisPath) && fs.readFileSync(cordisPath, 'utf8').includes(DSH_CORDIS_FENCE_START)) {
       const bak = backupFileIfExists(cordisPath, dryRun);
       if (bak) backups.push(toForwardSlash(bak));
-      if (removeFencedBlock(cordisPath, DSH_CORDIS_FENCE_START, DSH_CORDIS_FENCE_END, dryRun)) {
+      if (removeFencedBlock(cordisPath, DSH_CORDIS_FENCE_START, DSH_CORDIS_FENCE_END, dryRun, { yamlList: true })) {
         touched = true;
         files.push(toForwardSlash(cordisPath));
       }
@@ -1452,25 +1603,46 @@ const codexAdapter: ClientAdapter = {
     const sharedSkillPath = path.join(getSharedAgentsSkillDir(env), 'SKILL.md');
     const backups: string[] = [];
     const files: string[] = [
-      toForwardSlash(codexTomlPath),
       toForwardSlash(codexHooksPath),
       toForwardSlash(codexPromptPath),
       toForwardSlash(sharedSkillPath),
     ];
     const notes: string[] = [];
 
-    const bakToml = backupFileIfExists(codexTomlPath, dryRun);
-    if (bakToml) backups.push(toForwardSlash(bakToml));
+    const existingToml = fs.existsSync(codexTomlPath) ? fs.readFileSync(codexTomlPath, 'utf8') : '';
+    const hasCodexFence =
+      existingToml.includes(CODEX_TOML_FENCE_START) && existingToml.includes(CODEX_TOML_FENCE_END);
+    const outsideCodexFence = hasCodexFence
+      ? stripFencedSection(existingToml, CODEX_TOML_FENCE_START, CODEX_TOML_FENCE_END)
+      : existingToml;
+    const hasUnmanagedCodexTable =
+      /^\s*\[\s*mcp_servers\s*\.\s*(?:"obsidiary"|'obsidiary'|obsidiary)(?:\s*\.\s*[^\]]+)?\s*\]/m.test(
+        outsideCodexFence,
+      ) || /^\s*mcp_servers\s*\.\s*(?:"obsidiary"|'obsidiary'|obsidiary)\b/m.test(outsideCodexFence);
 
-    if (!dryRun) {
-      const existingToml = fs.existsSync(codexTomlPath) ? fs.readFileSync(codexTomlPath, 'utf8') : '';
-      const block = buildCodexTomlBlock({
-        mcpEntryJs: env.mcpEntryJs,
-        vaultPath: config.vaultPath,
-        nodeBin: env.nodeBin,
-      });
-      const nextToml = upsertFencedBlock(existingToml, CODEX_TOML_FENCE_START, CODEX_TOML_FENCE_END, block);
-      atomicWriteFileSync(codexTomlPath, nextToml);
+    if (!hasUnmanagedCodexTable) {
+      const bakToml = backupFileIfExists(codexTomlPath, dryRun);
+      if (bakToml) backups.push(toForwardSlash(bakToml));
+
+      if (!dryRun) {
+        const block = buildCodexTomlBlock({
+          mcpEntryJs: env.mcpEntryJs,
+          vaultPath: config.vaultPath,
+          nodeBin: env.nodeBin,
+        });
+        const nextToml = upsertFencedBlock(
+          existingToml,
+          CODEX_TOML_FENCE_START,
+          CODEX_TOML_FENCE_END,
+          block,
+        );
+        atomicWriteFileSync(codexTomlPath, nextToml);
+      }
+      files.unshift(toForwardSlash(codexTomlPath));
+    } else {
+      notes.push(
+        'Detected existing unmanaged [mcp_servers.obsidiary] entry in ~/.codex/config.toml; left untouched to avoid duplicate TOML table.',
+      );
     }
 
     const hooksRes = upsertCodexHooksJson(

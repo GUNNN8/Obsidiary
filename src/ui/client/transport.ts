@@ -20,6 +20,11 @@ function getCsrfToken(): string {
   return meta?.content?.trim() ?? '';
 }
 
+function getMcpAppToken(): string {
+  const meta = document.querySelector<HTMLMetaElement>('meta[name="obsidiary-app-token"]');
+  return meta?.content?.trim() ?? '';
+}
+
 function extractMcpToolPayload(result: {
   isError?: boolean;
   structuredContent?: Record<string, unknown>;
@@ -130,7 +135,7 @@ export function createControlPlaneTransport(): ControlPlaneTransport {
       async call<T = unknown>(action: string, params?: Record<string, unknown>): Promise<T> {
         const res = await app.callServerTool({
           name: 'obsidiary_app_action',
-          arguments: { action, params: params ?? {} },
+          arguments: { action, params: params ?? {}, appToken: getMcpAppToken() },
         });
         return extractMcpToolPayload(
           res as Parameters<typeof extractMcpToolPayload>[0],

@@ -10,8 +10,9 @@ Default Vault path: **`~/ObsidiaryVault`** (configurable via `obsidiary init <pa
 ├── .obsidiary/               # [Hidden derived directory, gitignored, ignored by Obsidian]
 │   ├── .tmp/                 # Atomic staging folder (prevents cloud-sync temp conflicts)
 │   ├── index.sqlite          # Derived FTS5 + bi-temporal graph + V2 vectors + access stats (rebuildable)
-│   ├── .write.lock           # Transient cross-process write mutex
-│   ├── .dream.lock           # Auto-Dream mutex (PID + 1h expiry)
+│   ├── .write.lock           # Transient cross-process write mutex (PID + token ownership)
+│   ├── .dream.lock           # Auto-Dream mutex (PID + nonce ownership + 1h expiry)
+│   ├── .dream-spawn.lock     # Detached worker spawn serializer (PID + 90s TTL)
 │   ├── .last-write           # Last write timestamp for quiescence cooldown
 │   ├── dream-pending.json    # Tier 2 host subagent handoff payload (48h TTL)
 │   └── dream-worker.log      # Compact JSONL background worker audit log (capped at 200 lines)
@@ -71,7 +72,7 @@ relations:                    # Optional: typed graph edges (synced with body wi
 valid_from: 2026-12-07T01:30:00+08:00
 valid_until:                  # Empty while current; set when superseded
 superseded_by:                # Target ID or [[New Note]] when superseded
-source_agent: antigravity     # antigravity | dsh | claude-code | codex | human | cli | dream-worker | console
+source_agent: antigravity     # antigravity | dsh | claude-code | claude-desktop | codex | human | cli | dream-worker | console
 created: 2026-12-07T01:30:00+08:00
 updated: 2026-12-07T01:30:00+08:00
 verified_at: 2026-12-07T01:30:00+08:00
@@ -102,7 +103,7 @@ Obsidian resolves `[[wikilinks]]` by **filename stem** (case-insensitive), not Y
 - Run `obsidiary reindex --fix-links` anytime to canonicalize links across an existing Vault (every modified note is snapshotted in `history.sqlite`).
 
 ### 3.4 Readable Filenames & Routing
-- New notes use `sanitizeNoteFilename(title)` preserving original casing, CJK characters, and single spaces while stripping unsafe filesystem / Obsidian link characters (`<>:"/\|?*#[]^`) and avoiding Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, etc.).
+- New notes use `sanitizeNoteFilename(title)` preserving original casing, CJK characters, and single spaces while stripping leading dots/spaces and unsafe filesystem / Obsidian link characters (`<>:"/\|?*#[]^`), guarding both bare and dotted Windows reserved device names (`CON` → `CON note`, `CON.txt` → `note-CON.txt`, `PRN`, `AUX`, `NUL`, etc.), and prefixing reserved Workspace Vault slugs with `ws-`.
 - Project routing is unified: `type: project`, `domain: project`, or an explicit `project` field routes under `30-Projects/<project-slug>/`. Inside a Workspace Vault (`@<slug>`), omitted `project` defaults to `<slug>`.
 - Inline `#tag` extraction strips trailing `/` and ignores pure numbers / PR numbers like `#1713/`.
 
@@ -113,15 +114,21 @@ All read, update, link, and graph operations accept any of:
 - Global URI: `memory://20-Domains/tech/obsidian-arch`, `memory://id/<id>`, `memory://title/<title>`
 - Workspace Vault URI: `memory://@<slug>/30-Projects/<slug>/architecture` (see [Workspace Vaults](workspace-vaults.md))
 
-## 4. Forgiving Parser (Human-Friendly Plain Notes)
+## 4. Forgiving Parser & Privacy Normalization
 
 Notes created directly in Obsidian **without any YAML frontmatter** are indexed seamlessly without modifying your file:
 - `id`: deterministic hash of normalized relative path (`note_<hash>`)
 - `title`: first `# H1` heading, otherwise filename stem
 - `domain`: inferred from top-level folder (`20-Domains/life/` → `life`, etc.)
-- `visibility`: defaults to `shared`, but automatically upgrades to **`private`** if the path/filename contains `private` or the body contains `#private`
+- `visibility`: defaults to `shared`; regardless of whether YAML frontmatter is present, any note whose path/filename contains `private`, whose YAML `tags` include `private`, or whose body contains `#private` / `#private/*` is unconditionally classified as **`private`**
 - `status`: `archived` inside `90-Archive/`, otherwise `active`
 - `valid_from` / `updated`: derived from filesystem `birthtime` / `mtime`
+
+Frontmatter parsing enforces the following normalization and fail-closed rules across all notes:
+- Strips leading UTF-8 BOMs (`\uFEFF`) before matching YAML frontmatter;
+- Parses `visibility` and `status` case-insensitively (`trim().toLowerCase()`);
+- Fails closed to `visibility: private` when malformed or unclosed YAML frontmatter mentions `visibility: private` or a `private` tag;
+- Validates frontmatter timestamps (`created`, `updated`, `modified`, `valid_from`, `valid_until`, `verified_at`) against a strict ISO date/timestamp format, falling back to safe filesystem `mtime` / current ISO timestamps on invalid values.
 
 ## 5. `MEMORY.md` Hot Pointer Index
 

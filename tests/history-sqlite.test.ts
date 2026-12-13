@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { resolveConfig } from '../src/config.js';
 import { ObsidiaryService } from '../src/governance/service.js';
@@ -395,4 +396,115 @@ test('Stage 24A: SQLite history listRevisions supports offset pagination, multi-
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+});
+
+test('Batch 2 H15 + H17 + #9-27: INCREMENTAL auto_vacuum on fresh & legacy DBs, zero orphan blobs on no-op, visibility upgrade privacy, and NaN limit safety', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'obsidiary-b2-hist-'));
+  try {
+    // 1. H15: Fresh ObsidiaryHistoryDatabase has PRAGMA auto_vacuum === 2 (INCREMENTAL)
+    const freshPath = path.join(dir, '.obsidiary', 'history.sqlite');
+    const hist = new ObsidiaryHistoryDatabase(freshPath);
+    try {
+      const avFresh = hist.db.prepare('PRAGMA auto_vacuum;').get() as { auto_vacuum: number };
+      assert.equal(avFresh.auto_vacuum, 2, 'Fresh history DB must have auto_vacuum=2 (INCREMENTAL)');
+
+      // 2. H17: beforeContent === afterContent skips revision AND inserts ZERO orphan blobs
+      const identical = '---\ntitle: Same\nvisibility: shared\n---\n# Same\n\nUnchanged body.\n';
+      const noopId = hist.recordRevision({
+        noteId: 'note_noop',
+        relPath: '20-Domains/tech/same.md',
+        title: 'Same',
+        action: 'update',
+        message: 'noop edit',
+        beforeContent: identical,
+        afterContent: identical,
+        visibility: 'shared',
+      });
+      assert.equal(noopId, undefined);
+      const statsAfterNoop = hist.getStats();
+      assert.equal(statsAfterNoop.revisionCount, 0);
+      assert.equal(statsAfterNoop.blobCount, 0, 'No-op revision must not leak orphan blobs');
+
+      // 3. H17: Visibility upgrade to private retroactively hides ALL prior revisions of that note
+      const sharedV1 = '---\nid: note_priv_upgrade\ntitle: Sensitive Draft\nvisibility: shared\n---\n# Sensitive Draft\n\nv1 content\n';
+      const sharedV2 = '---\nid: note_priv_upgrade\ntitle: Sensitive Draft\nvisibility: shared\n---\n# Sensitive Draft\n\nv2 content\n';
+      const privateV3 = '---\nid: note_priv_upgrade\ntitle: Sensitive Draft\nvisibility: private\n---\n# Sensitive Draft\n\nv3 secret content\n';
+
+      const rev1 = hist.recordRevision({
+        noteId: 'note_priv_upgrade',
+        relPath: '20-Domains/life/sensitive.md',
+        title: 'Sensitive Draft',
+        action: 'create',
+        message: 'create shared',
+        beforeContent: null,
+        afterContent: sharedV1,
+        visibility: 'shared',
+      });
+      const rev2 = hist.recordRevision({
+        noteId: 'note_priv_upgrade',
+        relPath: '20-Domains/life/sensitive.md',
+        title: 'Sensitive Draft',
+        action: 'update',
+        message: 'update shared',
+        beforeContent: sharedV1,
+        afterContent: sharedV2,
+        visibility: 'shared',
+      });
+      assert.ok(rev1 && rev2);
+      assert.equal(hist.listRevisions({ includePrivate: false }).totalMatched, 2);
+
+      // Even if caller forgets to pass visibility:'private', afterContent frontmatter parses as private
+      const rev3 = hist.recordRevision({
+        noteId: 'note_priv_upgrade',
+        relPath: '20-Domains/life/sensitive.md',
+        title: 'Sensitive Draft',
+        action: 'update',
+        message: 'upgrade to private',
+        beforeContent: sharedV2,
+        afterContent: privateV3,
+        visibility: 'shared',
+      });
+      assert.ok(rev3);
+
+      // Public listing MUST hide rev1, rev2, AND rev3; detail access without includePrivate MUST throw
+      assert.equal(hist.listRevisions({ includePrivate: false }).totalMatched, 0);
+      assert.equal(hist.listRevisions({ includePrivate: true }).totalMatched, 3);
+      assert.throws(() => hist.getRevisionDetail(rev1, { includePrivate: false }));
+      assert.throws(() => hist.getRevisionDetail(rev2, { includePrivate: false }));
+      assert.throws(() => hist.getRevisionDetail(rev3, { includePrivate: false }));
+
+      // 4. #9-27: NaN / Infinity limit & offset fall back safely instead of binding NULL
+      const safePage = hist.listRevisions({
+        limit: Number.NaN,
+        offset: Number.POSITIVE_INFINITY,
+        includePrivate: true,
+      });
+      assert.equal(safePage.limit, 40);
+      assert.equal(safePage.offset, 0);
+      assert.equal(safePage.revisions.length, 3);
+    } finally {
+      hist.close();
+    }
+
+    // 5. H15: Legacy existing DB with auto_vacuum=0 is migrated via one-time VACUUM to 2 (INCREMENTAL)
+    const legacyPath = path.join(dir, 'legacy-history.sqlite');
+    const rawDb = new DatabaseSync(legacyPath);
+    try {
+      rawDb.exec('PRAGMA journal_mode = WAL; CREATE TABLE dummy (id INTEGER PRIMARY KEY); INSERT INTO dummy VALUES (1);');
+      const avLegacyBefore = rawDb.prepare('PRAGMA auto_vacuum;').get() as { auto_vacuum: number };
+      assert.equal(avLegacyBefore.auto_vacuum, 0);
+    } finally {
+      rawDb.close();
+    }
+
+    const migrated = new ObsidiaryHistoryDatabase(legacyPath);
+    try {
+      const avLegacyAfter = migrated.db.prepare('PRAGMA auto_vacuum;').get() as { auto_vacuum: number };
+      assert.equal(avLegacyAfter.auto_vacuum, 2, 'Legacy auto_vacuum=0 DB must migrate to INCREMENTAL (2)');
+    } finally {
+      migrated.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

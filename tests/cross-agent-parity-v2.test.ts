@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -30,6 +32,12 @@ import type { DreamWorkerTrigger } from '../src/governance/dream-worker.js';
 import { ObsidiaryService } from '../src/governance/service.js';
 import { createWorkspaceVault, WorkspaceVaultRouter } from '../src/governance/workspace-vaults.js';
 import { processCodexHook } from '../src/hooks/codex.js';
+import {
+  PRE_RECALL_VECTOR_TIMEOUT_MS,
+  runPreRecallForPrompt,
+} from '../src/hooks/pre-recall-core.js';
+import { buildDualVaultSessionStartData } from '../src/hooks/session-start-core.js';
+import { evaluateAndSpawnStopDream } from '../src/hooks/stop-dream-core.js';
 import { createMcpIdleDreamScheduler } from '../src/mcp/idle-dream.js';
 import { createObsidiaryMcpServer } from '../src/mcp/server.js';
 import { MANAGED_FENCE_END, MANAGED_FENCE_START } from '../src/vault/hot-index.js';
@@ -153,7 +161,14 @@ test('Stage 25A: McpIdleDreamScheduler debounces writes, throttles rescans, hono
         });
         assert.equal(scheduler.pendingTimerCount(), 1, 'Second write must coalesce onto single per-vault timer');
 
-        await sleep(80);
+        const waitForSpawns = async (expectedCount: number, timeoutMs = 800): Promise<void> => {
+          const deadline = Date.now() + timeoutMs;
+          while (spawnedCalls.length < expectedCount && Date.now() < deadline) {
+            await sleep(15);
+          }
+        };
+
+        await waitForSpawns(1);
         assert.equal(spawnedCalls.length, 1, 'Debounced write should trigger exactly one mcp_idle spawn');
         assert.equal(spawnedCalls[0]!.trigger, 'mcp_idle');
         assert.equal(
@@ -169,7 +184,7 @@ test('Stage 25A: McpIdleDreamScheduler debounces writes, throttles rescans, hono
 
         // 4. Independent workspace vault check triggers separately for @alpha
         scheduler.markDirty(wsVaultPath);
-        await sleep(80);
+        await waitForSpawns(2);
         assert.equal(spawnedCalls.length, 2, 'Workspace vault must evaluate independently of global throttle');
         assert.equal(spawnedCalls[1]!.trigger, 'mcp_idle');
         assert.equal(
@@ -597,6 +612,7 @@ test('Stage 25C: Codex hooks.json protocols, cross-shell command, zero AGENTS.md
     entryJs: 'C:\\Apps\\Obsidiary\\dist\\hook-codex.js',
     event: 'session-start',
     vaultPath: 'C:\\Users\\Test\\ObsidiaryVault',
+    platform: 'win32',
   });
   assert.equal(
     portable,
@@ -842,6 +858,213 @@ test('Stage 25C: Codex hooks.json protocols, cross-shell command, zero AGENTS.md
     assert.equal(codexHooksAfterRm.hooks.UserPromptSubmit, undefined);
     assert.equal(codexHooksAfterRm.hooks.Stop, undefined);
   } finally {
+    if (prevCfgEnv === undefined) delete process.env.OBSIDIARY_CONFIG_PATH;
+    else process.env.OBSIDIARY_CONFIG_PATH = prevCfgEnv;
+    if (prevSkipObs === undefined) delete process.env.OBSIDIARY_SKIP_OBSIDIAN_REGISTRY;
+    else process.env.OBSIDIARY_SKIP_OBSIDIAN_REGISTRY = prevSkipObs;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Batch 2 H28: Dual-vault Pre-Recall runs concurrently with shared query embedding, tight timeout, AbortSignal, and hook spawn lock safety', async () => {
+  assert.ok(PRE_RECALL_VECTOR_TIMEOUT_MS <= 1000, 'Pre-Recall vector timeout must stay <= 1000ms');
+
+  const tmp = createTempDir('obsidiary-h28-prerecall-');
+  const prevCfgEnv = process.env.OBSIDIARY_CONFIG_PATH;
+  const prevSkipObs = process.env.OBSIDIARY_SKIP_OBSIDIAN_REGISTRY;
+  process.env.OBSIDIARY_CONFIG_PATH = path.join(tmp, 'config.json');
+  process.env.OBSIDIARY_SKIP_OBSIDIAN_REGISTRY = '1';
+
+  let embedDelayMs = 0;
+  let embedRequestCount = 0;
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+    req.on('end', () => {
+      if (req.url === '/api/embed') {
+        embedRequestCount++;
+        const payload = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as {
+          input?: string | string[];
+        };
+        const inputs = Array.isArray(payload.input) ? payload.input : [payload.input ?? ''];
+        const embeddings = inputs.map(() => [0.9, 0.1, 0.1, 0.1]);
+        const send = () => {
+          if (res.writableEnded) return;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ embeddings }));
+        };
+        if (embedDelayMs > 0) {
+          const t = setTimeout(send, embedDelayMs);
+          t.unref?.();
+        } else {
+          send();
+        }
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+
+  try {
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const port = (server.address() as AddressInfo).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    const globalVaultPath = path.join(tmp, 'global-vault');
+    const wsDir = path.join(tmp, 'ws-parallel');
+    const wsVaultPath = path.join(tmp, 'ws-parallel-vault');
+    fs.mkdirSync(wsDir, { recursive: true });
+
+    saveUserConfig({
+      vaultPath: globalVaultPath,
+      gitAutoSnapshot: false,
+      syncDshAgentsMd: false,
+      history: { backend: 'off' },
+      embedding: {
+        enabled: true,
+        provider: 'ollama',
+        baseUrl,
+        model: 'test-parallel-embed',
+        minSimilarity: 0.45,
+        timeoutMs: 4000,
+      },
+      dream: {
+        enabled: true,
+        autoTriggerOnStop: true,
+        autoTriggerOnSessionStart: true,
+        minHours: 0,
+        minChangedNotes: 1,
+        quiescenceSeconds: 0,
+      },
+    });
+
+    const globalCfg = resolveConfig({
+      vaultPath: globalVaultPath,
+      gitAutoSnapshot: false,
+      syncDshAgentsMd: false,
+    });
+    const globalSvc = new ObsidiaryService(globalCfg, undefined, {
+      asyncGit: false,
+      asyncEmbeddings: false,
+    });
+    globalSvc.initVault({ initGit: false });
+    globalSvc.saveMemory({
+      title: '全局并行缓存约定',
+      type: 'decision',
+      domain: 'tech',
+      summary: 'NebulaGateway 熔断阈值统一为 850ms',
+      content: '- [gateway] NebulaGateway 熔断阈值统一设置为 850ms。',
+    });
+    await globalSvc.syncEmbeddings({ force: true });
+    globalSvc.close();
+
+    createWorkspaceVault({
+      workspacePath: wsDir,
+      slug: 'nebula',
+      vaultPath: wsVaultPath,
+      engineMode: 'inherit',
+      globalConfig: globalCfg,
+    });
+    const wsCfg = resolveConfig({
+      vaultPath: wsVaultPath,
+      gitAutoSnapshot: false,
+      syncDshAgentsMd: false,
+    });
+    const wsSvc = new ObsidiaryService(wsCfg, undefined, {
+      asyncGit: false,
+      asyncEmbeddings: false,
+    });
+    wsSvc.saveMemory({
+      title: 'Nebula 分片端口清单',
+      type: 'decision',
+      domain: 'project',
+      summary: 'NebulaGateway 在本项目使用端口 27443',
+      content: '- [nebula] NebulaGateway 本地集群控制端口固定为 27443。',
+    });
+    await wsSvc.syncEmbeddings({ force: true });
+    wsSvc.close();
+
+    // 1. Concurrent dual-vault Pre-Recall shares ONE memoized query embedding call across both vaults
+    embedDelayMs = 220;
+    embedRequestCount = 0;
+    const t0 = Date.now();
+    const res1 = await runPreRecallForPrompt({
+      config: globalCfg,
+      rawInput: '查一下 NebulaGateway 熔断阈值和端口配置',
+      cwd: wsDir,
+      dedupByLastInputHash: false,
+    });
+    const elapsed1 = Date.now() - t0;
+    assert.equal(embedRequestCount, 1, 'Dual-vault Pre-Recall sharing provider/model must compute query embedding once');
+    assert.ok(res1.injectedText && res1.injectedCount >= 2, 'Expected hits from both local and global vaults');
+    assert.match(res1.injectedText, /\[LOCAL:@nebula\]/);
+    assert.match(res1.injectedText, /\[GLOBAL\]/);
+    assert.ok(elapsed1 < 1200, `Expected concurrent dual-vault recall well within budget, took ${elapsed1}ms`);
+
+    // 2. Slow/hanging embedding server is bounded by tight parallel timeout (never 2x sequential stall)
+    embedDelayMs = 2500;
+    embedRequestCount = 0;
+    const t1 = Date.now();
+    const res2 = await runPreRecallForPrompt({
+      config: globalCfg,
+      rawInput: 'NebulaGateway 端口 27443 与 850ms 熔断',
+      cwd: wsDir,
+      dedupByLastInputHash: false,
+      vectorTimeoutMs: 300,
+      overallTimeoutMs: 650,
+    });
+    const elapsed2 = Date.now() - t1;
+    assert.equal(embedRequestCount, 1, 'Hanging shared provider must only be queried once');
+    assert.ok(elapsed2 < 950, `Expected tight parallel timeout <950ms instead of 2x stall, took ${elapsed2}ms`);
+    assert.ok(
+      res2.injectedText && res2.injectedText.includes('NebulaGateway'),
+      'Lexical BM25/Trigram fallback must still inject matches when vector times out',
+    );
+
+    // 3. AbortSignal immediately short-circuits Pre-Recall
+    const ac = new AbortController();
+    const t2 = Date.now();
+    const abortTimer = setTimeout(() => ac.abort(), 80);
+    const res3 = await runPreRecallForPrompt({
+      config: globalCfg,
+      rawInput: 'NebulaGateway 熔断阈值',
+      cwd: wsDir,
+      dedupByLastInputHash: false,
+      signal: ac.signal,
+      vectorTimeoutMs: 1000,
+      overallTimeoutMs: 1500,
+    });
+    clearTimeout(abortTimer);
+    const elapsed3 = Date.now() - t2;
+    assert.equal(res3.injectedText, null);
+    assert.equal(res3.injectedCount, 0);
+    assert.ok(elapsed3 < 500, `Aborted Pre-Recall should settle promptly, took ${elapsed3}ms`);
+
+    // 4. Stop & SessionStart hooks cleanly handle `{ spawned: false, reason: 'lock_busy' }` without error noise
+    const stopRes = evaluateAndSpawnStopDream({
+      config: globalCfg,
+      cwd: wsDir,
+      trigger: 'stop',
+      spawnWorker: () => ({ spawned: false, reason: 'lock_busy' }),
+    });
+    assert.equal(stopRes.spawned, false);
+    assert.equal(stopRes.globalSpawned, false);
+    assert.equal(stopRes.globalReason, 'lock_busy');
+    assert.equal(stopRes.workspaceSpawned, false);
+    assert.equal(stopRes.workspaceReason, 'lock_busy');
+
+    const ssData = buildDualVaultSessionStartData({
+      config: globalCfg,
+      cwd: wsDir,
+      hostKind: 'claude-code',
+      skipTier2: true,
+      skipDreamSpawn: false,
+      spawnWorker: () => ({ spawned: false, reason: 'lock_busy' }),
+    });
+    assert.ok(ssData && ssData.fullText.includes('Obsidiary Long-Term Memory Active'));
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
     if (prevCfgEnv === undefined) delete process.env.OBSIDIARY_CONFIG_PATH;
     else process.env.OBSIDIARY_CONFIG_PATH = prevCfgEnv;
     if (prevSkipObs === undefined) delete process.env.OBSIDIARY_SKIP_OBSIDIAN_REGISTRY;

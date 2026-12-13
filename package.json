@@ -1,6 +1,6 @@
 {
   "name": "@gunnn8/obsidiary",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Obsidiary — Local-first, Obsidian-backed, vendor-neutral long-term memory infrastructure for AI Agents (Antigravity, DeepSeek Harness, Claude Code, Claude Desktop, Codex, and any MCP/CLI agent).",
   "type": "module",
   "license": "MIT",
@@ -33,6 +33,7 @@
     "antigravity"
   ],
   "files": [
+    "assets",
     "dist",
     "packages/dsh-obsidiary",
     "README.md",
@@ -42,8 +43,6 @@
     "LICENSE"
   ],
   "exports": {
-    ".": "./dist/mcp.js",
-    "./cli": "./dist/cli.js",
     "./dsh-plugin": "./dist/dsh-plugin.js",
     "./package.json": "./package.json"
   },
@@ -53,11 +52,11 @@
   },
   "scripts": {
     "build:ui": "node scripts/build-ui.mjs",
-    "build": "tsc && node scripts/build-ui.mjs",
-    "typecheck": "tsc --noEmit && tsc -p tsconfig.ui.json --noEmit",
+    "build": "node -e \"import('node:fs').then(f=>f.rmSync('dist',{recursive:true,force:true}))\" && tsc && node scripts/build-ui.mjs",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.ui.json --noEmit && tsc -p tsconfig.test.json --noEmit",
     "test": "node --test dist-test/tests/*.test.js",
-    "test:build": "tsc -p tsconfig.test.json",
-    "eval": "tsc -p tsconfig.test.json && node dist-test/eval/benchmark.js",
+    "test:build": "node -e \"import('node:fs').then(f=>f.rmSync('dist-test',{recursive:true,force:true}))\" && tsc -p tsconfig.test.json",
+    "eval": "npm run test:build && node dist-test/eval/benchmark.js",
     "check:privacy": "node scripts/privacy-check.mjs",
     "check": "npm run typecheck && npm run build && npm run test:build && npm test && npm run check:privacy",
     "prepublishOnly": "npm run check"

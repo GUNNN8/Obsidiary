@@ -125,7 +125,6 @@ export function createMcpIdleDreamScheduler(options: McpIdleDreamOptions): McpId
     if (prevCheck !== undefined && throttleMs > 0 && currentMs - prevCheck < throttleMs) {
       return { checked: false, spawned: false, reason: 'memory_throttled' };
     }
-    lastCheckAtMs.set(key, currentMs);
 
     let tempService: ObsidiaryService | undefined;
     let targetSvc: ObsidiaryService;
@@ -154,6 +153,9 @@ export function createMcpIdleDreamScheduler(options: McpIdleDreamOptions): McpId
         nowMs: currentMs,
       });
       if (!gate.eligible) {
+        if (gate.blockedBy === 'time_gate' || gate.blockedBy === 'signal_gate') {
+          lastCheckAtMs.set(key, currentMs);
+        }
         return {
           checked: true,
           spawned: false,
@@ -165,6 +167,9 @@ export function createMcpIdleDreamScheduler(options: McpIdleDreamOptions): McpId
         trigger: 'mcp_idle',
         workerScriptPath: options.workerScriptPath,
       });
+      if (spawned) {
+        lastCheckAtMs.set(key, currentMs);
+      }
       return {
         checked: true,
         spawned,
@@ -187,26 +192,45 @@ export function createMcpIdleDreamScheduler(options: McpIdleDreamOptions): McpId
     }
     const effectiveCfg = resolved.config;
     const key = normalizeFsPath(effectiveCfg.vaultPath);
-    const existing = timers.get(key);
-    if (existing) {
-      clearTimeout(existing);
-      timers.delete(key);
-    }
+    const scheduleDirtyAttempt = (vaultTarget: string, delay: number): void => {
+      const prevTimer = timers.get(key);
+      if (prevTimer) {
+        clearTimeout(prevTimer);
+        timers.delete(key);
+      }
+      const timer = setTimeout(() => {
+        timers.delete(key);
+        if (closed) return;
+        try {
+          const result = checkVaultNow(vaultTarget);
+          if (
+            !closed &&
+            !result.spawned &&
+            (result.reason === 'memory_throttled' ||
+              result.reason === 'write_quiescence' ||
+              result.reason === 'lock_busy')
+          ) {
+            const throttleMs =
+              options.scanThrottleMs ?? Math.max(effectiveCfg.dream.scanThrottleMinutes, 1) * 60_000;
+            const prevCheck = lastCheckAtMs.get(key);
+            const remainingThrottle =
+              result.reason === 'memory_throttled' && prevCheck !== undefined
+                ? Math.max(500, throttleMs - (now() - prevCheck) + 250)
+                : Math.max(delay, 500);
+            scheduleDirtyAttempt(vaultTarget, remainingThrottle);
+          }
+        } catch {
+          // Fail-open
+        }
+      }, Math.max(0, delay));
+      timer.unref?.();
+      timers.set(key, timer);
+    };
 
     const delayMs =
       options.idleDebounceMs ??
       Math.max(effectiveCfg.dream.quiescenceSeconds * 1000 + 500, 30_000);
-    const timer = setTimeout(() => {
-      timers.delete(key);
-      if (closed) return;
-      try {
-        checkVaultNow(effectiveCfg.vaultPath);
-      } catch {
-        // Fail-open
-      }
-    }, Math.max(0, delayMs));
-    timer.unref?.();
-    timers.set(key, timer);
+    scheduleDirtyAttempt(effectiveCfg.vaultPath, delayMs);
   };
 
   const scheduleBootCheck = (): void => {

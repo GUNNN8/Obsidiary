@@ -103,7 +103,7 @@ export interface SanitizedConfigView {
 
 export interface DreamGateView {
   eligible: boolean;
-  blockedBy?: string;
+  blockedBy?: 'write_quiescence' | 'time_gate' | 'scan_throttle' | 'signal_gate' | 'lock_busy' | string;
   reason: string;
   lastDreamAt?: string;
   hoursSinceLastDream?: number;
@@ -116,6 +116,37 @@ export interface DreamGateView {
   quiescenceSeconds?: number;
   secondsSinceLastWrite?: number;
   lockHolderPid?: number;
+}
+
+export interface DreamL2ActionLogView {
+  kind: string;
+  modelUsed: string;
+  outcome: 'applied' | 'skipped' | 'error' | string;
+  decision?: string;
+  detail: string;
+}
+
+export interface DreamWorkerResult {
+  ranAt?: string;
+  trigger?: string;
+  tier?: 'tier1_openai_api' | 'tier2_host_subagent' | 'tier3_manual' | string;
+  skipped: boolean;
+  skipReason?: string;
+  waitedQuiescenceMs?: number;
+  l1Report?: {
+    skipped?: boolean;
+    scope?: 'incremental' | 'full' | string;
+    gate?: DreamGateView;
+    forgettingApplied?: unknown[];
+    deltaBrief?: {
+      needsSemanticLlm?: boolean;
+      dirtyNotesScanned?: number;
+      workItems?: unknown[];
+    };
+  };
+  l2Actions?: DreamL2ActionLogView[];
+  pendingWritten?: boolean;
+  durationMs?: number;
 }
 
 export interface HotIndexOverview {
@@ -161,6 +192,7 @@ export interface DashboardState {
   vaultInitialized: boolean;
   defaultVaultPath: string;
   config: SanitizedConfigView;
+  globalConfig?: SanitizedConfigView;
   doctor: DoctorReportView;
   hotIndex: HotIndexOverview;
   dreamGate: DreamGateView;

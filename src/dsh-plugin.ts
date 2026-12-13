@@ -3,6 +3,10 @@ import fs from 'node:fs';
 import type http from 'node:http';
 import path from 'node:path';
 import {
+  resolveDefaultConnectEnv,
+  type ConnectEnvironment,
+} from './adapters/connect.js';
+import {
   getUserConfigPath,
   normalizeFsPath,
   resolveConfig,
@@ -11,9 +15,9 @@ import {
   toForwardSlash,
   type ObsidiaryConfig,
 } from './config.js';
+import { getObsidiaryProjectRoot } from './governance/doctor.js';
 import {
-  isDreamPendingNotifyDue,
-  markDreamPendingNotified,
+  claimDreamPendingNotification,
   readDreamPending,
 } from './governance/dream-gate.js';
 import { resolveDreamTier } from './governance/dream-llm.js';
@@ -25,13 +29,19 @@ import {
   WorkspaceVaultRouter,
 } from './governance/workspace-vaults.js';
 import { runPreRecallForPrompt } from './hooks/pre-recall-core.js';
-import { buildDualVaultSessionStartData } from './hooks/session-start-core.js';
-import { evaluateAndSpawnStopDream } from './hooks/stop-dream-core.js';
+import {
+  buildDualVaultSessionStartData,
+  capInjectedHotIndex,
+  isVaultInitializedOnDisk,
+} from './hooks/session-start-core.js';
+import {
+  evaluateAndSpawnStopDream,
+  type DreamSpawnOutcome,
+} from './hooks/stop-dream-core.js';
 import { buildTier2DelegationLines } from './hooks/tier2-delegation.js';
 import { handleControlPlaneAction } from './ui/controller.js';
 import { computeUiBuildFingerprint, loadDashboardHtml } from './ui/html-loader.js';
 import { openBrowserUrl } from './ui/http-server.js';
-import { stripVolatileHotHeader } from './vault/hot-index.js';
 import type { WorkspaceVaultBinding } from './types.js';
 
 export const name = 'obsidiary-bridge';
@@ -187,11 +197,12 @@ export interface DshPluginConfig {
   vaultPath?: string;
   projectRoot?: string;
   /** Optional overrides primarily used by automated tests. */
+  connectEnv?: ConnectEnvironment;
   spawnWorker?: (params: {
     vaultPath: string;
     trigger: DreamWorkerTrigger;
     workerScriptPath?: string;
-  }) => boolean;
+  }) => DreamSpawnOutcome;
   now?: () => number;
 }
 
@@ -199,6 +210,27 @@ export const DSH_PANEL_ROUTE_PREFIX = '/obsidiary-panel';
 const MAX_PANEL_BODY_BYTES = 1024 * 1024; // 1 MiB
 const MAX_CACHE_ENTRIES = 64;
 const CONTEXT_SUMMARY_MAX_CHARS = 120;
+const LOOPBACK_HOST_HEADER_RE = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/;
+
+export function isLoopbackHostHeader(hostHeader: string | string[] | undefined): boolean {
+  if (typeof hostHeader !== 'string') return false;
+  const clean = hostHeader.trim().toLowerCase();
+  if (!LOOPBACK_HOST_HEADER_RE.test(clean)) return false;
+  const colonIdx = clean.lastIndexOf(':');
+  const hasPort = clean.startsWith('[::1]') ? clean.length > 5 : colonIdx !== -1;
+  if (hasPort) {
+    const portNum = Number(clean.slice(colonIdx + 1));
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return false;
+  }
+  return true;
+}
+
+function timingSafeEqualString(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.byteLength !== bufB.byteLength) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
 
 function writePanelJson(
   res: http.ServerResponse,
@@ -377,23 +409,43 @@ function buildDshProtocolText(vaultPath: string): string {
 export function apply(ctx: DshPluginContext, pluginConfig?: DshPluginConfig): void {
   const globalCache = new Map<string, string>();
   const workspaceCache = new Map<string, string>();
-  const tier2CheckedAgents = new Set<string>();
+  const tier2CheckedKeys = new Set<string>();
+  const MAX_TIER2_CHECKED_KEYS = 256;
+  const markTier2Checked = (key: string): void => {
+    if (tier2CheckedKeys.size >= MAX_TIER2_CHECKED_KEYS) {
+      const oldest = tier2CheckedKeys.values().next().value;
+      if (oldest !== undefined) tier2CheckedKeys.delete(oldest);
+    }
+    tier2CheckedKeys.add(key);
+  };
   const spawnWorker = pluginConfig?.spawnWorker;
   const nowFn = pluginConfig?.now ?? (() => Date.now());
 
-  let cachedConfigMtime = -2;
+  let cachedConfigFingerprint = '';
   let cachedConfig: ObsidiaryConfig | undefined;
   let cachedBindings: WorkspaceVaultBinding[] = [];
 
+  const readConfigFingerprint = (cfgPath: string): string => {
+    try {
+      const st = fs.statSync(cfgPath);
+      if (st.size <= 32 * 1024) {
+        return `${st.size}:${fs.readFileSync(cfgPath, 'utf8')}`;
+      }
+      return `${st.size}:${st.mtimeMs}`;
+    } catch {
+      return 'missing';
+    }
+  };
+
   const getEffectiveState = (): {
     config: ObsidiaryConfig;
-    configMtime: number;
+    configFingerprint: string;
     bindings: WorkspaceVaultBinding[];
   } => {
     const cfgPath = getUserConfigPath();
-    const cfgMtime = safeStatMtimeMs(cfgPath);
-    if (!cachedConfig || cfgMtime !== cachedConfigMtime) {
-      cachedConfigMtime = cfgMtime;
+    const cfgFingerprint = readConfigFingerprint(cfgPath);
+    if (!cachedConfig || cfgFingerprint !== cachedConfigFingerprint) {
+      cachedConfigFingerprint = cfgFingerprint;
       cachedConfig = resolveConfig(
         pluginConfig?.vaultPath
           ? { vaultPath: pluginConfig.vaultPath, gitAutoSnapshot: false, syncDshAgentsMd: false }
@@ -403,33 +455,48 @@ export function apply(ctx: DshPluginContext, pluginConfig?: DshPluginConfig): vo
     }
     return {
       config: cachedConfig,
-      configMtime: cfgMtime,
+      configFingerprint: cfgFingerprint,
       bindings: cachedBindings,
     };
   };
 
   const getGlobalHotIndexSection = (cwd?: string): string => {
     try {
-      const { config, configMtime } = getEffectiveState();
-      if (!fs.existsSync(config.vaultPath)) return '';
+      const { config, configFingerprint } = getEffectiveState();
+      if (!isVaultInitializedOnDisk(config.vaultPath)) return '';
       const normVault = normalizeFsPath(config.vaultPath);
       const normCwd = cwd ? normalizeFsPath(cwd) : '';
       const memMtime = safeStatMtimeMs(path.join(config.vaultPath, 'MEMORY.md'));
       const idxMtime = safeStatMtimeMs(config.indexPath);
-      const cacheKey = `${normVault}|${normCwd}|${memMtime}|${idxMtime}|${configMtime}`;
+      const cacheKey = `${normVault}|${normCwd}|${memMtime}|${idxMtime}|${configFingerprint}`;
       const hit = globalCache.get(cacheKey);
       if (hit !== undefined) return hit;
 
-      const data = buildDualVaultSessionStartData({
-        config,
-        cwd,
-        hostKind: 'dsh',
-        includeProtocolSummary: false,
-        skipTier2: true,
-        skipDreamSpawn: true,
-        nowMs: nowFn(),
+      // Global-only bootstrap (avoids opening/syncing workspace vault redundantly)
+      const svc = new ObsidiaryService(config, undefined, {
+        asyncGit: false,
+        asyncEmbeddings: false,
       });
-      const text = data?.globalBlock ?? '';
+      let text = '';
+      try {
+        const boot = svc.bootstrapContext({ cwd, includePrivate: false });
+        const vaultForward = boot.vaultPath.replace(/\\/g, '/');
+        const globalParts: string[] = [
+          `[Obsidiary Long-Term Memory Active | Vault: ${vaultForward}]`,
+          '以下为跨 Agent 共享的热记忆指针索引（按需调用 MCP 工具 `mcp__obsidiary__memory_recall` / `mcp__obsidiary__memory_read` 获取深层记忆与图谱关联）：',
+          '',
+          capInjectedHotIndex(boot.hotIndex),
+        ];
+        if (boot.projectContext && boot.projectContext.notes.length > 0) {
+          globalParts.push('', `## 当前工作区自动路由项目：${boot.projectContext.project}`);
+          for (const n of boot.projectContext.notes.slice(0, 5)) {
+            globalParts.push(`- [[${n.title}]] (\`${n.uri}\`) — ${n.summary}`);
+          }
+        }
+        text = globalParts.join('\n');
+      } finally {
+        svc.close();
+      }
       putBoundedCache(globalCache, cacheKey, text);
       return text;
     } catch {
@@ -440,15 +507,15 @@ export function apply(ctx: DshPluginContext, pluginConfig?: DshPluginConfig): vo
   const getWorkspaceHotIndexSection = (cwd?: string): string => {
     try {
       if (!cwd) return '';
-      const { config, configMtime, bindings } = getEffectiveState();
+      const { config, configFingerprint, bindings } = getEffectiveState();
       const wsBinding = findWorkspaceVaultByCwd(cwd, bindings);
-      if (!wsBinding || !fs.existsSync(wsBinding.vaultPath)) {
+      if (!wsBinding || !isVaultInitializedOnDisk(wsBinding.vaultPath)) {
         return '';
       }
       const wsPolicies = resolveEffectiveWorkspaceVaultPolicies(wsBinding);
       const memPath = path.join(wsBinding.vaultPath, 'MEMORY.md');
       const memMtime = safeStatMtimeMs(memPath);
-      const cacheKey = `${normalizeFsPath(wsBinding.vaultPath)}|${wsBinding.slug}|${wsPolicies.dreamMode}|${wsPolicies.embeddingMode}|${wsBinding.strictLock}|${memMtime}|${configMtime}`;
+      const cacheKey = `${normalizeFsPath(wsBinding.vaultPath)}|${wsBinding.slug}|${wsPolicies.dreamMode}|${wsPolicies.embeddingMode}|${wsBinding.strictLock}|${memMtime}|${configFingerprint}`;
       const hit = workspaceCache.get(cacheKey);
       if (hit !== undefined) return hit;
 
@@ -472,7 +539,7 @@ export function apply(ctx: DshPluginContext, pluginConfig?: DshPluginConfig): vo
         `[Obsidiary Workspace Vault Active | vault: "${wsBinding.slug}" | workspace: ${wsBinding.workspacePath} | dreamMode: ${wsPolicies.dreamMode} | embeddingMode: ${wsPolicies.embeddingMode} | strictLock: ${wsBinding.strictLock}]`,
         `以下为当前工作区专属记忆库热索引（物理独立于全局库）。在当前工作区进行任何写/改/删操作时，**必须显式指定 \`vault: "${wsBinding.slug}"\`（本项目私有/专属知识）或 \`vault: "global"\`（跨项目通用个人画像/偏好/硬件）**，严禁双向污染混淆：`,
         '',
-        stripVolatileHotHeader(hotIndexRaw).trim(),
+        capInjectedHotIndex(hotIndexRaw),
       ].join('\n');
       putBoundedCache(workspaceCache, cacheKey, text);
       return text;
@@ -512,16 +579,14 @@ export function apply(ctx: DshPluginContext, pluginConfig?: DshPluginConfig): vo
     retirement: 'The Obsidiary workspace-vault hot-memory index section has been unloaded.',
   });
 
-  // Prewarm caches on agent/created and run non-blocking SessionStart Dream backup check
+  // Prewarm caches on agent/created and run non-blocking SessionStart Dream backup check (single pass)
   ctx.on('agent/created', async ({ agent }) => {
     try {
       const cwd = resolveAgentCwd(ctx, agent);
-      getGlobalHotIndexSection(cwd);
-      getWorkspaceHotIndexSection(cwd);
       if (!isSubagentSession(agent)) {
-        const { config } = getEffectiveState();
-        // Trigger SessionStart Dream backup check (without consuming Tier 2 lock here; Tier 2 delivers on first pre-step)
-        buildDualVaultSessionStartData({
+        const { config, configFingerprint, bindings } = getEffectiveState();
+        // Single dual-vault pass warms both caches and triggers SessionStart Dream backup check
+        const data = buildDualVaultSessionStartData({
           config,
           cwd,
           hostKind: 'dsh',
@@ -531,6 +596,32 @@ export function apply(ctx: DshPluginContext, pluginConfig?: DshPluginConfig): vo
           nowMs: nowFn(),
           spawnWorker,
         });
+        if (data?.globalBlock) {
+          const normVault = normalizeFsPath(config.vaultPath);
+          const normCwd = cwd ? normalizeFsPath(cwd) : '';
+          const memMtime = safeStatMtimeMs(path.join(config.vaultPath, 'MEMORY.md'));
+          const idxMtime = safeStatMtimeMs(config.indexPath);
+          putBoundedCache(
+            globalCache,
+            `${normVault}|${normCwd}|${memMtime}|${idxMtime}|${configFingerprint}`,
+            data.globalBlock,
+          );
+        }
+        if (data?.workspaceBlock && cwd) {
+          const wsBinding = findWorkspaceVaultByCwd(cwd, bindings);
+          if (wsBinding) {
+            const wsPolicies = resolveEffectiveWorkspaceVaultPolicies(wsBinding);
+            const memMtime = safeStatMtimeMs(path.join(wsBinding.vaultPath, 'MEMORY.md'));
+            putBoundedCache(
+              workspaceCache,
+              `${normalizeFsPath(wsBinding.vaultPath)}|${wsBinding.slug}|${wsPolicies.dreamMode}|${wsPolicies.embeddingMode}|${wsBinding.strictLock}|${memMtime}|${configFingerprint}`,
+              data.workspaceBlock,
+            );
+          }
+        }
+      } else {
+        getGlobalHotIndexSection(cwd);
+        getWorkspaceHotIndexSection(cwd);
       }
     } catch {
       // Fail-open: never block agent creation
@@ -539,7 +630,12 @@ export function apply(ctx: DshPluginContext, pluginConfig?: DshPluginConfig): vo
 
   ctx.on('agent/disposed', ({ agent }) => {
     if (agent?.id) {
-      tier2CheckedAgents.delete(agent.id);
+      const prefix = `${agent.id}:`;
+      for (const k of [...tier2CheckedKeys]) {
+        if (k.startsWith(prefix)) {
+          tier2CheckedKeys.delete(k);
+        }
+      }
     }
   });
 
@@ -566,7 +662,7 @@ export function apply(ctx: DshPluginContext, pluginConfig?: DshPluginConfig): vo
       const { config, bindings } = getEffectiveState();
       const toInject: DshUserMessageLike[] = [];
 
-      // 1. Calibrated dual-vault Pre-Recall
+      // 1. Calibrated dual-vault Pre-Recall (parallel + tight timeout + AbortSignal aware)
       const recallRes = await runPreRecallForPrompt({
         config,
         rawInput: userText,
@@ -574,6 +670,7 @@ export function apply(ctx: DshPluginContext, pluginConfig?: DshPluginConfig): vo
         cwd,
         dedupByLastInputHash: false,
         nowMs,
+        signal,
       });
       if (signal?.aborted) {
         return decision;
@@ -588,69 +685,69 @@ export function apply(ctx: DshPluginContext, pluginConfig?: DshPluginConfig): vo
         );
       }
 
-      // 2. Once-per-session Tier 2 subagent handoff (respects 6h notification lock per vault)
-      if (!tier2CheckedAgents.has(agent.id)) {
-        tier2CheckedAgents.add(agent.id);
-        const tier2Sections: string[] = [];
-        let totalPendingItems = 0;
+      // 2. Once-per-(session, vault) Tier 2 subagent handoff (supports mid-session cd + atomic 6h claim)
+      const tier2Sections: string[] = [];
+      let totalPendingItems = 0;
 
-        // Check bound workspace vault first
-        const wsBinding = findWorkspaceVaultByCwd(cwd, bindings);
-        if (wsBinding && fs.existsSync(wsBinding.vaultPath)) {
+      const wsBinding = findWorkspaceVaultByCwd(cwd, bindings);
+      if (wsBinding && isVaultInitializedOnDisk(wsBinding.vaultPath)) {
+        const wsCheckKey = `${agent.id}:${wsBinding.slug}`;
+        if (!tier2CheckedKeys.has(wsCheckKey)) {
+          markTier2Checked(wsCheckKey);
           const wsCfg = resolveWorkspaceVaultConfig(wsBinding, config);
           const wsTier = resolveDreamTier(wsCfg);
-          const wsPending = readDreamPending(wsCfg.vaultPath, nowMs);
-          if (
-            wsPending &&
-            wsTier.tier === 'tier2_host_subagent' &&
-            isDreamPendingNotifyDue(wsPending, 6, nowMs)
-          ) {
-            markDreamPendingNotified(wsCfg.vaultPath, nowMs);
-            totalPendingItems += wsPending.workItemsCount;
-            tier2Sections.push(
-              ...buildTier2DelegationLines('dsh', wsTier, wsPending, {
-                vaultSlug: wsBinding.slug,
-                workspacePath: wsBinding.workspacePath,
-              }),
-            );
+          if (wsTier.tier === 'tier2_host_subagent' && readDreamPending(wsCfg.vaultPath, nowMs)) {
+            const claimedWs = claimDreamPendingNotification(wsCfg.vaultPath, 6, nowMs);
+            if (claimedWs) {
+              totalPendingItems += claimedWs.workItemsCount;
+              tier2Sections.push(
+                ...buildTier2DelegationLines('dsh', wsTier, claimedWs, {
+                  vaultSlug: wsBinding.slug,
+                  workspacePath: wsBinding.workspacePath,
+                }),
+              );
+            }
           }
         }
+      }
 
-        // Check global vault
-        if (fs.existsSync(config.vaultPath)) {
-          const globalTier = resolveDreamTier(config);
-          const globalPending = readDreamPending(config.vaultPath, nowMs);
-          if (
-            globalPending &&
-            globalTier.tier === 'tier2_host_subagent' &&
-            isDreamPendingNotifyDue(globalPending, 6, nowMs)
-          ) {
-            markDreamPendingNotified(config.vaultPath, nowMs);
-            totalPendingItems += globalPending.workItemsCount;
-            tier2Sections.push(...buildTier2DelegationLines('dsh', globalTier, globalPending));
+      const globalCheckKey = `${agent.id}:global`;
+      if (!tier2CheckedKeys.has(globalCheckKey) && isVaultInitializedOnDisk(config.vaultPath)) {
+        markTier2Checked(globalCheckKey);
+        const globalTier = resolveDreamTier(config);
+        if (globalTier.tier === 'tier2_host_subagent' && readDreamPending(config.vaultPath, nowMs)) {
+          const claimedGlobal = claimDreamPendingNotification(config.vaultPath, 6, nowMs);
+          if (claimedGlobal) {
+            totalPendingItems += claimedGlobal.workItemsCount;
+            tier2Sections.push(...buildTier2DelegationLines('dsh', globalTier, claimedGlobal));
           }
         }
+      }
 
-        const tier2Text = tier2Sections.join('\n').trim();
-        if (tier2Text) {
-          toInject.push(
-            createNoticeUserMessage({
-              kind: 'obsidiary-dream-tier2',
-              summary: `Auto-Dream 2.1 后台整理待办（${totalPendingItems} 项）`,
-              text: tier2Text,
-            }),
-          );
-        }
+      const tier2Text = tier2Sections.join('\n').trim();
+      if (tier2Text) {
+        toInject.push(
+          createNoticeUserMessage({
+            kind: 'obsidiary-dream-tier2',
+            summary: `Auto-Dream 2.1 后台整理待办（${totalPendingItems} 项）`,
+            text: tier2Text,
+          }),
+        );
       }
 
       if (toInject.length === 0) {
         return decision;
       }
 
-      // Splice right after the claimed batch (after user prompt, before runtime context)
+      // Splice right after the claimed batch (match by reference OR message id if middleware cloned objects)
+      const incomingIds = new Set(
+        messages.map((m) => (m as { id?: unknown }).id).filter((id): id is string => typeof id === 'string' && id.length > 0),
+      );
       let lastClaimedIndex = -1;
       for (let i = decision.messages.length - 1; i >= 0; i--) {
-        if (messages.includes(decision.messages[i]!)) {
+        const msg = decision.messages[i]!;
+        const msgId = (msg as { id?: unknown }).id;
+        if (messages.includes(msg) || (typeof msgId === 'string' && incomingIds.has(msgId))) {
           lastClaimedIndex = i;
           break;
         }
@@ -695,54 +792,106 @@ export function apply(ctx: DshPluginContext, pluginConfig?: DshPluginConfig): vo
     const startedAt = new Date().toISOString();
     const buildFingerprint = computeUiBuildFingerprint(pluginConfig?.projectRoot);
 
-    let panelVaultPath: string | undefined;
-    let panelService: ObsidiaryService | undefined;
-    let panelRouter: WorkspaceVaultRouter | undefined;
+    interface PanelBackendSlot {
+      vaultPath: string;
+      service: ObsidiaryService;
+      router: WorkspaceVaultRouter;
+      activeRefs: number;
+      retired: boolean;
+    }
 
-    const closePanelBackend = (): void => {
-      if (panelRouter) {
+    let currentSlot: PanelBackendSlot | undefined;
+
+    const closeSlotNow = (slot: PanelBackendSlot): void => {
+      try {
+        slot.router.close(true);
+      } catch {
         try {
-          panelRouter.close(true);
+          slot.service.close();
         } catch {
           // ignore close errors during teardown
         }
-      } else if (panelService) {
-        try {
-          panelService.close();
-        } catch {
-          // ignore
-        }
       }
-      panelRouter = undefined;
-      panelService = undefined;
-      panelVaultPath = undefined;
     };
 
-    const getPanelBackend = (): {
+    const retireSlot = (slot: PanelBackendSlot | undefined): void => {
+      if (!slot) return;
+      slot.retired = true;
+      if (slot.activeRefs <= 0) {
+        closeSlotNow(slot);
+      }
+    };
+
+    const closePanelBackend = (): void => {
+      const slot = currentSlot;
+      currentSlot = undefined;
+      retireSlot(slot);
+    };
+
+    const acquirePanelBackend = (): {
       config: ObsidiaryConfig;
       service: ObsidiaryService;
       router: WorkspaceVaultRouter;
+      release: () => void;
     } => {
-      const { config } = getEffectiveState();
-      const normVault = normalizeFsPath(config.vaultPath);
-      if (!panelService || !panelRouter || panelVaultPath !== normVault) {
-        closePanelBackend();
-        panelService = new ObsidiaryService(config, undefined, {
+      // H11: Use un-overridden persisted config for Control Plane (never inherit hook-only
+      // `gitAutoSnapshot: false` / `syncDshAgentsMd: false` overrides from getEffectiveState()).
+      const panelConfig = resolveConfig(
+        pluginConfig?.vaultPath ? { vaultPath: pluginConfig.vaultPath } : undefined,
+      );
+      const normVault = normalizeFsPath(panelConfig.vaultPath);
+      if (!currentSlot || currentSlot.vaultPath !== normVault) {
+        const previous = currentSlot;
+        const service = new ObsidiaryService(panelConfig, undefined, {
           deferDatabaseIfUninitialized: true,
           asyncGit: false,
           asyncEmbeddings: false,
         });
-        panelRouter = new WorkspaceVaultRouter(panelService);
-        panelVaultPath = normVault;
+        const router = new WorkspaceVaultRouter(service);
+        currentSlot = {
+          vaultPath: normVault,
+          service,
+          router,
+          activeRefs: 0,
+          retired: false,
+        };
+        retireSlot(previous);
       }
-      return { config, service: panelService, router: panelRouter };
+      const slot = currentSlot;
+      slot.activeRefs++;
+      let released = false;
+      return {
+        config: slot.service.config,
+        service: slot.service,
+        router: slot.router,
+        release: () => {
+          if (released) return;
+          released = true;
+          slot.activeRefs = Math.max(0, slot.activeRefs - 1);
+          if (slot.retired && slot.activeRefs === 0) {
+            closeSlotNow(slot);
+          }
+        },
+      };
     };
+
+    const getPanelConnectEnv = (): ConnectEnvironment => ({
+      ...(pluginConfig?.connectEnv ??
+        resolveDefaultConnectEnv(pluginConfig?.projectRoot ?? getObsidiaryProjectRoot())),
+      insideDshWeb: true,
+    });
 
     const disposeRoute = webServer.register({
       kind: 'prefix',
       path: DSH_PANEL_ROUTE_PREFIX,
+      auth: 'required',
       handler: async (req, res) => {
         try {
+          if (!isLoopbackHostHeader(req.headers.host)) {
+            writePanelJson(res, 403, { ok: false, error: 'Forbidden host header' });
+            return;
+          }
+
           const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
           const pathname = reqUrl.pathname;
           const method = (req.method ?? 'GET').toUpperCase();
@@ -774,9 +923,11 @@ export function apply(ctx: DshPluginContext, pluginConfig?: DshPluginConfig): vo
             (pathname === `${DSH_PANEL_ROUTE_PREFIX}/` ||
               pathname === `${DSH_PANEL_ROUTE_PREFIX}/index.html`)
           ) {
+            const cspNonce = crypto.randomBytes(16).toString('base64');
             const html = loadDashboardHtml({
               projectRoot: pluginConfig?.projectRoot,
               csrfToken,
+              cspNonce,
             });
             res.writeHead(200, {
               'Content-Type': 'text/html; charset=utf-8',
@@ -784,7 +935,7 @@ export function apply(ctx: DshPluginContext, pluginConfig?: DshPluginConfig): vo
               'X-Content-Type-Options': 'nosniff',
               'X-Frame-Options': 'SAMEORIGIN',
               'Content-Security-Policy':
-                "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'self';",
+                `default-src 'none'; script-src 'nonce-${cspNonce}'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'self';`,
             });
             res.end(html);
             return;
@@ -796,7 +947,7 @@ export function apply(ctx: DshPluginContext, pluginConfig?: DshPluginConfig): vo
               return;
             }
             const suppliedToken = req.headers['x-obsidiary-token'];
-            if (typeof suppliedToken !== 'string' || suppliedToken !== csrfToken) {
+            if (typeof suppliedToken !== 'string' || !timingSafeEqualString(suppliedToken, csrfToken)) {
               writePanelJson(res, 403, {
                 ok: false,
                 error: 'Invalid or missing X-Obsidiary-Token',
@@ -813,18 +964,23 @@ export function apply(ctx: DshPluginContext, pluginConfig?: DshPluginConfig): vo
               return;
             }
 
-            const { service, router } = getPanelBackend();
-            const data = await handleControlPlaneAction(
-              {
-                service,
-                router,
-                projectRoot: pluginConfig?.projectRoot,
-                surface: 'web-http',
-              },
-              body.action,
-              body.params,
-            );
-            writePanelJson(res, 200, { ok: true, data });
+            const backend = acquirePanelBackend();
+            try {
+              const data = await handleControlPlaneAction(
+                {
+                  service: backend.service,
+                  router: backend.router,
+                  projectRoot: pluginConfig?.projectRoot,
+                  connectEnv: getPanelConnectEnv(),
+                  surface: 'web-http',
+                },
+                body.action,
+                body.params,
+              );
+              writePanelJson(res, 200, { ok: true, data });
+            } finally {
+              backend.release();
+            }
             return;
           }
 
@@ -852,12 +1008,13 @@ export function apply(ctx: DshPluginContext, pluginConfig?: DshPluginConfig): vo
       name: 'obsidiary',
       description: '打开 Obsidiary 记忆控制面板（左侧栏面板或 http://127.0.0.1:4319）',
       handler: ({ rawInput }) => {
-        const arg = rawInput.trim().toLowerCase();
+        const tokens = rawInput.trim().toLowerCase().split(/\s+/).filter(Boolean);
         const validTabs = new Set(['overview', 'models', 'recall', 'archive']);
-        const tab = validTabs.has(arg) ? arg : undefined;
+        const wantsOpen = tokens.includes('open') || tokens.includes('web');
+        const tab = tokens.find((t) => validTabs.has(t));
         const localUrl = resolveDefaultUiUrl(tab);
 
-        if (arg === 'open' || arg === 'web') {
+        if (wantsOpen) {
           const opened =
             process.env.OBSIDIARY_DISABLE_BROWSER_OPEN === '1'
               ? false
@@ -888,7 +1045,7 @@ export function apply(ctx: DshPluginContext, pluginConfig?: DshPluginConfig): vo
   ctx.effect?.(() => () => {
     globalCache.clear();
     workspaceCache.clear();
-    tier2CheckedAgents.clear();
+    tier2CheckedKeys.clear();
     cachedConfig = undefined;
     cachedBindings = [];
   });

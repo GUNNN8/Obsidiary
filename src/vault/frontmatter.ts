@@ -22,8 +22,12 @@ import {
   type StructuredObservationInput,
 } from '../types.js';
 
-const FRONTMATTER_REGEX = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
-const WIKILINK_REGEX = /\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]/g;
+const FRONTMATTER_REGEX = /^---\r?\n(?:---(?:\r?\n|$)|([\s\S]*?)\r?\n---(?:\r?\n|$))/;
+const SAFE_ISO_TIMESTAMP_REGEX =
+  /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
+const RAW_FM_PRIVATE_VISIBILITY_REGEX = /^\s*visibility\s*:\s*['"]?private['"]?/im;
+const RAW_FM_PRIVATE_TAG_REGEX = /(?:^|[\s,\[('"]|-\s*['"]?)#?private\b/i;
+const WIKILINK_REGEX = /(?<!!)\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]/g;
 const INLINE_TAG_REGEX = /(?:^|[\s(])#([\p{L}\p{N}_/-]+)/gu;
 const OBSERVATION_REGEX = /^\s*[-*]\s+\[([a-zA-Z0-9_-]{1,32})\]\s+(.+?)\s*$/;
 const INLINE_RELATION_REGEX = /^\s*[-*]\s+([a-z_]{2,24})\s+\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|([^\]]*))?\]\]\s*$/i;
@@ -442,40 +446,90 @@ function parseYamlRelations(val: unknown): MemoryRelation[] {
   return results;
 }
 
+function rawFrontmatterSuggestsPrivate(rawFm: string): boolean {
+  return RAW_FM_PRIVATE_VISIBILITY_REGEX.test(rawFm) || RAW_FM_PRIVATE_TAG_REGEX.test(rawFm);
+}
+
+function sanitizeFrontmatterTimestamp(value: unknown, fallback: string): string;
+function sanitizeFrontmatterTimestamp(value: unknown, fallback: undefined): string | undefined;
+function sanitizeFrontmatterTimestamp(value: unknown, fallback?: string): string | undefined {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (SAFE_ISO_TIMESTAMP_REGEX.test(trimmed)) {
+      return trimmed;
+    }
+  }
+  return fallback;
+}
+
 export function parseMemoryMarkdown(
   raw: string,
   relPath: string,
-  absPath: string,
-  stat: { mtimeMs: number; size: number; birthtimeMs?: number },
+  absPath = relPath,
+  stat: { mtimeMs: number; size: number; birthtimeMs?: number } = {
+    mtimeMs: Date.now(),
+    size: Buffer.byteLength(raw, 'utf8'),
+  },
 ): ParsedMemoryNote {
   const normalizedRel = toForwardSlash(relPath);
   const contentHash = crypto.createHash('sha1').update(raw).digest('hex');
+  const cleanedRaw = raw.startsWith('\uFEFF') ? raw.slice(1) : raw;
 
   let hasFrontmatter = false;
   let fmObj: Record<string, unknown> = {};
-  let body = raw;
+  let body = cleanedRaw;
+  let malformedFrontmatterPrivate = false;
 
-  const fmMatch = FRONTMATTER_REGEX.exec(raw);
+  const fmMatch = FRONTMATTER_REGEX.exec(cleanedRaw);
   if (fmMatch) {
-    try {
-      const parsed = YAML.parse(fmMatch[1] ?? '');
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        fmObj = parsed as Record<string, unknown>;
-        hasFrontmatter = true;
-        body = raw.slice(fmMatch[0].length);
+    const rawFmText = fmMatch[1] ?? '';
+    if (!rawFmText.trim()) {
+      // Empty YAML frontmatter block (`---\n---`)
+      fmObj = {};
+      hasFrontmatter = true;
+      body = cleanedRaw.slice(fmMatch[0].length);
+    } else {
+      try {
+        const parsed = YAML.parse(rawFmText);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          fmObj = parsed as Record<string, unknown>;
+          hasFrontmatter = true;
+          body = cleanedRaw.slice(fmMatch[0].length);
+        } else if (rawFrontmatterSuggestsPrivate(rawFmText)) {
+          malformedFrontmatterPrivate = true;
+        }
+      } catch {
+        // Forgiving parser: malformed YAML falls back gracefully instead of crashing indexing,
+        // while failing closed on privacy indicators present in the raw frontmatter text.
+        hasFrontmatter = false;
+        if (rawFrontmatterSuggestsPrivate(rawFmText)) {
+          malformedFrontmatterPrivate = true;
+        }
       }
-    } catch {
-      // Forgiving parser: malformed YAML falls back gracefully instead of crashing indexing
-      hasFrontmatter = false;
+    }
+  } else if (/^---\r?\n/.test(cleanedRaw)) {
+    // Unclosed frontmatter fence: fail closed if leading header declares visibility: private
+    const headerEnd = cleanedRaw.search(/\r?\n\r?\n/);
+    const leadingBlock = headerEnd >= 0 ? cleanedRaw.slice(0, headerEnd) : cleanedRaw.slice(0, 2000);
+    if (RAW_FM_PRIVATE_VISIBILITY_REGEX.test(leadingBlock)) {
+      malformedFrontmatterPrivate = true;
     }
   }
 
   const filenameBase = path.basename(normalizedRel, path.extname(normalizedRel));
-  const title =
-    (typeof fmObj.title === 'string' && fmObj.title.trim()) ||
-    (typeof fmObj.name === 'string' && fmObj.name.trim()) ||
-    extractFirstHeading(body) ||
-    filenameBase;
+  const rawTitle =
+    typeof fmObj.title === 'string'
+      ? fmObj.title.trim()
+      : typeof fmObj.title === 'number' && Number.isFinite(fmObj.title)
+        ? String(fmObj.title)
+        : '';
+  const rawName =
+    typeof fmObj.name === 'string'
+      ? fmObj.name.trim()
+      : typeof fmObj.name === 'number' && Number.isFinite(fmObj.name)
+        ? String(fmObj.name)
+        : '';
+  const title = rawTitle || rawName || extractFirstHeading(body) || filenameBase;
 
   const domain: MemoryDomain = isIn(MEMORY_DOMAINS, fmObj.domain)
     ? fmObj.domain
@@ -486,22 +540,34 @@ export function parseMemoryMarkdown(
     : inferTypeFromRelPath(normalizedRel);
 
   const inlineTags = extractInlineTags(body);
-  const fmTags = parseYamlStringArray(fmObj.tags).map((t) => t.toLowerCase().replace(/^#/, ''));
+  const rawFmTags = Array.isArray(fmObj.tags)
+    ? parseYamlStringArray(fmObj.tags)
+    : typeof fmObj.tags === 'string'
+      ? fmObj.tags.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean)
+      : [];
+  const fmTags = rawFmTags.map((t) => t.toLowerCase().replace(/^#/, ''));
   const tags = [...new Set([...fmTags, ...inlineTags])];
 
-  // Safety-by-default: path or tag mentioning private upgrades visibility to private
-  let visibility: MemoryVisibility = isIn(MEMORY_VISIBILITIES, fmObj.visibility)
-    ? fmObj.visibility
+  // Safety-by-default (SECURITY.md #1): normalize visibility/status case and ALWAYS upgrade
+  // to private when path, tags, or malformed frontmatter indicates privacy.
+  const normalizedVisibility =
+    typeof fmObj.visibility === 'string' ? fmObj.visibility.trim().toLowerCase() : undefined;
+  let visibility: MemoryVisibility = isIn(MEMORY_VISIBILITIES, normalizedVisibility)
+    ? normalizedVisibility
     : 'shared';
+  const hasPrivateTag = tags.some((t) => t === 'private' || t.startsWith('private/'));
   if (
-    !hasFrontmatter &&
-    (normalizedRel.toLowerCase().includes('private') || tags.includes('private'))
+    malformedFrontmatterPrivate ||
+    normalizedRel.toLowerCase().includes('private') ||
+    hasPrivateTag
   ) {
     visibility = 'private';
   }
 
-  const status: MemoryStatus = isIn(MEMORY_STATUSES, fmObj.status)
-    ? fmObj.status
+  const normalizedStatus =
+    typeof fmObj.status === 'string' ? fmObj.status.trim().toLowerCase() : undefined;
+  const status: MemoryStatus = isIn(MEMORY_STATUSES, normalizedStatus)
+    ? normalizedStatus
     : normalizedRel.toLowerCase().startsWith('90-archive/')
       ? 'archived'
       : 'active';
@@ -510,29 +576,23 @@ export function parseMemoryMarkdown(
     ? fmObj.confidence
     : 'high';
 
-  const mtimeIso = formatLocalIsoTimestamp(new Date(stat.mtimeMs));
-  const birthIso = formatLocalIsoTimestamp(new Date(stat.birthtimeMs ?? stat.mtimeMs));
+  const mtimeIso = formatLocalIsoTimestamp(
+    Number.isFinite(stat.mtimeMs) ? new Date(stat.mtimeMs) : new Date(),
+  );
+  const birthIso = formatLocalIsoTimestamp(
+    Number.isFinite(stat.birthtimeMs ?? stat.mtimeMs)
+      ? new Date(stat.birthtimeMs ?? stat.mtimeMs)
+      : new Date(),
+  );
 
-  const created =
-    typeof fmObj.created === 'string' && fmObj.created.trim() ? fmObj.created.trim() : birthIso;
+  const created = sanitizeFrontmatterTimestamp(fmObj.created, birthIso);
   const updated =
-    typeof fmObj.updated === 'string' && fmObj.updated.trim()
-      ? fmObj.updated.trim()
-      : typeof fmObj.modified === 'string' && fmObj.modified.trim()
-        ? fmObj.modified.trim()
-        : mtimeIso;
-  const valid_from =
-    typeof fmObj.valid_from === 'string' && fmObj.valid_from.trim()
-      ? fmObj.valid_from.trim()
-      : created;
-  const valid_until =
-    typeof fmObj.valid_until === 'string' && fmObj.valid_until.trim()
-      ? fmObj.valid_until.trim()
-      : undefined;
-  const verified_at =
-    typeof fmObj.verified_at === 'string' && fmObj.verified_at.trim()
-      ? fmObj.verified_at.trim()
-      : updated;
+    sanitizeFrontmatterTimestamp(fmObj.updated, undefined) ??
+    sanitizeFrontmatterTimestamp(fmObj.modified, undefined) ??
+    mtimeIso;
+  const valid_from = sanitizeFrontmatterTimestamp(fmObj.valid_from, created);
+  const valid_until = sanitizeFrontmatterTimestamp(fmObj.valid_until, undefined);
+  const verified_at = sanitizeFrontmatterTimestamp(fmObj.verified_at, updated);
 
   const summary =
     (typeof fmObj.summary === 'string' && fmObj.summary.trim()) ||
@@ -580,7 +640,9 @@ export function parseMemoryMarkdown(
     ...(workspace_paths.length > 0 ? { workspace_paths } : {}),
     visibility,
     status,
-    pinned: Boolean(fmObj.pinned),
+    pinned:
+      fmObj.pinned === true ||
+      (typeof fmObj.pinned === 'string' && fmObj.pinned.trim().toLowerCase() === 'true'),
     confidence,
     summary,
     ...(context ? { context } : {}),
@@ -684,7 +746,7 @@ export function serializeMemoryMarkdown(meta: MemoryFrontmatter, body: string): 
   }).trimEnd();
 
   const finalBody =
-    meta.relations && meta.relations.length > 0
+    meta.relations !== undefined
       ? syncRelationsSection(body, meta.relations)
       : `${body.trimEnd()}\n`;
 
@@ -775,9 +837,10 @@ export function appendStructuredMemoryBody(
     howToApply?: string;
   },
 ): string {
-  const baseWithoutRel = existingBody
-    .replace(/\r?\n?## 关联知识\r?\n[\s\S]*?(?=\r?\n## |\r?\n# |$)/, '')
-    .trimEnd();
+  const relSectionPattern = /\r?\n?## 关联知识\r?\n[\s\S]*?(?=\r?\n## |\r?\n# |$)/;
+  const existingRelMatch = relSectionPattern.exec(existingBody);
+  const preservedRelSection = existingRelMatch ? existingRelMatch[0].trim() : '';
+  const baseWithoutRel = existingBody.replace(relSectionPattern, '').trimEnd();
 
   const rawContent = params.content?.trim() ?? '';
   const extractedRawObsLines: string[] = [];
@@ -901,7 +964,48 @@ export function appendStructuredMemoryBody(
       : rationaleLines.join('\n');
   }
 
+  if (preservedRelSection) {
+    workingBody = workingBody
+      ? `${workingBody.trimEnd()}\n\n${preservedRelSection}`
+      : preservedRelSection;
+  }
+
   return `${workingBody.trimEnd()}\n`;
+}
+
+function computeFencedLineMask(lines: string[]): boolean[] {
+  const mask: boolean[] = new Array<boolean>(lines.length).fill(false);
+  let inFence = false;
+  let fenceChar = '';
+  let fenceLen = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i]!.trimStart();
+    if (!inFence) {
+      const openMatch = /^(`{3,}|~{3,})(.*)$/.exec(trimmed);
+      if (openMatch) {
+        const seq = openMatch[1]!;
+        const rest = openMatch[2] ?? '';
+        // Per CommonMark, backtick fence info strings cannot contain backticks
+        if (seq[0] === '~' || !rest.includes('`')) {
+          inFence = true;
+          fenceChar = seq[0]!;
+          fenceLen = seq.length;
+          mask[i] = true;
+          continue;
+        }
+      }
+    } else {
+      mask[i] = true;
+      const closeMatch = /^(`{3,}|~{3,})\s*$/.exec(trimmed);
+      if (closeMatch && closeMatch[1]![0] === fenceChar && closeMatch[1]!.length >= fenceLen) {
+        inFence = false;
+        fenceChar = '';
+        fenceLen = 0;
+      }
+    }
+  }
+  return mask;
 }
 
 export function patchMarkdownObservations(
@@ -914,25 +1018,28 @@ export function patchMarkdownObservations(
 ): { body: string; changed: boolean; changes: string[] } {
   const changes: string[] = [];
   const lines = body.split(/\r?\n/);
+  const initialFenceMask = computeFencedLineMask(lines);
 
   // 1. Exact single-line replacements (e.g., relative date -> absolute date) without rewriting surrounding prose
   for (const rep of patch.replaceLines ?? []) {
     const idx = rep.line - 1;
     if (idx < 0 || idx >= lines.length) continue;
+    if (initialFenceMask[idx]) continue;
     const current = lines[idx]!;
     if (rep.oldText && current.includes(rep.oldText) && rep.oldText !== rep.newText) {
-      lines[idx] = current.replace(rep.oldText, rep.newText);
+      lines[idx] = current.replace(rep.oldText, () => rep.newText);
       changes.push(`L${rep.line}: replaced "${rep.oldText}" -> "${rep.newText}"`);
     }
   }
 
-  // 2. Remove superseded observation bullets only (never touch headings or narrative paragraphs)
+  // 2. Remove superseded observation bullets only (never touch headings, fenced code blocks, or narrative paragraphs)
   const removeNeedles = (patch.removeObservationSubstrings ?? [])
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
   let filteredLines = lines;
   if (removeNeedles.length > 0) {
-    filteredLines = lines.filter((line) => {
+    filteredLines = lines.filter((line, idx) => {
+      if (initialFenceMask[idx]) return true;
       if (!OBSERVATION_REGEX.test(line)) return true;
       const lower = line.toLowerCase();
       const matched = removeNeedles.find((needle) => lower.includes(needle));
@@ -945,36 +1052,56 @@ export function patchMarkdownObservations(
   }
 
   // 3. Append deduplicated atomic observations under ## Observations (before ## 关联知识)
-  const existingObsLower = new Set(
-    filteredLines
-      .filter((l) => OBSERVATION_REGEX.test(l))
-      .map((l) => l.trim().toLowerCase()),
-  );
+  const filteredFenceMask = computeFencedLineMask(filteredLines);
+  const existingObsEntries = filteredLines
+    .filter((l, idx) => !filteredFenceMask[idx] && OBSERVATION_REGEX.test(l))
+    .map((l) => {
+      const m = OBSERVATION_REGEX.exec(l);
+      const cat = (m?.[1] ?? 'fact').toLowerCase();
+      const rawText = (m?.[2] ?? '').trim().toLowerCase();
+      const ctxMatch = /^\(([^)]+)\)\s+/.exec(rawText);
+      const ctx = ctxMatch ? ctxMatch[1]!.trim() : '';
+      const strippedText = ctxMatch ? rawText.slice(ctxMatch[0].length).trim() : rawText;
+      return { line: l.trim().toLowerCase(), cat, ctx, text: strippedText };
+    });
+  const existingObsLines = new Set(existingObsEntries.map((e) => e.line));
   const linesToAdd: string[] = [];
   for (const obs of patch.addObservations ?? []) {
     if (!obs?.text?.trim()) continue;
     const formatted = formatObservationLine(obs);
     const key = formatted.trim().toLowerCase();
+    const normCat = (obs.category || 'fact').trim().toLowerCase();
+    const normCtx = (obs.context ?? '').trim().toLowerCase();
     const coreText = obs.text.trim().toLowerCase();
     const dup =
-      existingObsLower.has(key) ||
-      [...existingObsLower].some((ex) => ex.includes(coreText));
+      existingObsLines.has(key) ||
+      existingObsEntries.some(
+        (ex) =>
+          ex.cat === normCat &&
+          ex.ctx === normCtx &&
+          (ex.text === coreText || (coreText.length >= 16 && ex.text.includes(coreText))),
+      );
     if (!dup) {
-      existingObsLower.add(key);
+      existingObsLines.add(key);
+      existingObsEntries.push({ line: key, cat: normCat, ctx: normCtx, text: coreText });
       linesToAdd.push(formatted);
       changes.push(`added observation [${obs.category}]`);
     }
   }
 
   if (linesToAdd.length > 0) {
-    const relHeadingIdx = filteredLines.findIndex((l) => l.trim() === RELATED_SECTION_HEADING);
-    const obsHeadingIdx = filteredLines.findIndex((l) => /^##\s+Observations\s*$/i.test(l.trim()));
+    const relHeadingIdx = filteredLines.findIndex(
+      (l, idx) => !filteredFenceMask[idx] && l.trim() === RELATED_SECTION_HEADING,
+    );
+    const obsHeadingIdx = filteredLines.findIndex(
+      (l, idx) => !filteredFenceMask[idx] && /^##\s+Observations\s*$/i.test(l.trim()),
+    );
 
     if (obsHeadingIdx !== -1) {
-      // Find end of Observations section (next heading or end of file)
+      // Find end of Observations section (next heading outside fenced code blocks or end of file)
       let insertIdx = filteredLines.length;
       for (let i = obsHeadingIdx + 1; i < filteredLines.length; i++) {
-        if (/^#{1,2}\s+/.test(filteredLines[i]!.trim())) {
+        if (!filteredFenceMask[i] && /^#{1,2}\s+/.test(filteredLines[i]!.trim())) {
           insertIdx = i;
           break;
         }

@@ -1,4 +1,5 @@
 import { resolveConfig } from '../config.js';
+import { readHookStdinJson } from './stdin.js';
 import { evaluateAndSpawnStopDream } from './stop-dream-core.js';
 
 export interface AntigravityStopPayload {
@@ -96,12 +97,7 @@ function parseCliFlag(argv: string[], flag: string): string | undefined {
 export async function runStopHookCli(argv: string[] = process.argv.slice(2)): Promise<void> {
   try {
     const vaultOverride = parseCliFlag(argv, '--vault');
-    const chunks: Buffer[] = [];
-    for await (const chunk of process.stdin) {
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-    }
-    const raw = Buffer.concat(chunks).toString('utf8').trim();
-    const payload: AntigravityStopPayload = raw ? JSON.parse(raw) : {};
+    const payload = await readHookStdinJson<AntigravityStopPayload>();
     processStopHook(payload, vaultOverride ? { vaultPathOverride: vaultOverride } : undefined);
   } catch {
     // Fail-open invariant

@@ -22,6 +22,7 @@ import { resolveConfig, saveUserConfig, toForwardSlash } from '../src/config.js'
 import {
   apply as applyDshPlugin,
   DSH_PANEL_ROUTE_PREFIX,
+  isLoopbackHostHeader,
   type DshCommandResultLike,
   type DshPluginContext,
   type DshWebRouteLike,
@@ -40,6 +41,15 @@ function createTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
+function isolateConfigEnv(dir: string): () => void {
+  const prev = process.env.OBSIDIARY_CONFIG_PATH;
+  process.env.OBSIDIARY_CONFIG_PATH = path.join(dir, 'config.json');
+  return () => {
+    if (prev === undefined) delete process.env.OBSIDIARY_CONFIG_PATH;
+    else process.env.OBSIDIARY_CONFIG_PATH = prev;
+  };
+}
+
 test('Stage 26A: 5-client registry focus and Windows Claude Desktop MSIX 3-generation path resolution', () => {
   assert.deepEqual([...AGENT_TARGETS], [
     'antigravity',
@@ -52,6 +62,7 @@ test('Stage 26A: 5-client registry focus and Windows Claude Desktop MSIX 3-gener
   assert.equal((AGENT_TARGETS as readonly string[]).includes('windsurf'), false);
 
   const tmp = createTempDir('obsidiary-s26-claude-msix-');
+  const restoreConfigEnv = isolateConfigEnv(tmp);
   try {
     const homeDir = path.join(tmp, 'home');
     const localAppData = path.join(homeDir, 'AppData', 'Local');
@@ -176,6 +187,7 @@ test('Stage 26A: 5-client registry focus and Windows Claude Desktop MSIX 3-gener
     assert.equal(afterDisconnectJson.preferences.sidebarMode, 'chat');
     assert.equal(afterDisconnectJson.mcpServers?.obsidiary, undefined);
   } finally {
+    restoreConfigEnv();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
@@ -271,7 +283,7 @@ test('Stage 26B: DSH webServer /obsidiary-panel/ routes, CSRF/same-origin guard,
     assert.ok(registeredRoute, 'webServer route must be registered');
     assert.equal(registeredRoute.kind, 'prefix');
     assert.equal(registeredRoute.path, DSH_PANEL_ROUTE_PREFIX);
-    assert.equal(registeredRoute.auth, undefined, 'Route must inherit DSH default auth (required)');
+    assert.equal(registeredRoute.auth, 'required', 'Route must explicitly require DSH auth');
 
     assert.ok(registeredCmd, '/obsidiary command must be registered');
     assert.equal(registeredCmd.name, 'obsidiary');
@@ -476,6 +488,7 @@ test('Stage 26B: packages/dsh-obsidiary/client.js registers DSH left-sidebar pan
 
 test('Stage 26B: Claude/Codex /obsidiary command lifecycle, Obsidian Vault panel links, and proactive rules', () => {
   const tmp = createTempDir('obsidiary-s26-commands-links-');
+  const restoreConfigEnv = isolateConfigEnv(tmp);
   try {
     const homeDir = path.join(tmp, 'home');
     const vaultPath = path.join(tmp, 'vault');
@@ -540,31 +553,37 @@ test('Stage 26B: Claude/Codex /obsidiary command lifecycle, Obsidian Vault panel
     assert.equal(fs.existsSync(claudeCmdPath), false, 'Claude Code /obsidiary command must be removed on disconnect');
     assert.equal(fs.existsSync(codexPromptPath), false, 'Codex /prompts:obsidiary must be removed on disconnect');
   } finally {
+    restoreConfigEnv();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
 test('Stage 26.1: MCP server exposes standard obsidiary prompt and cross-host MCP Apps metadata', async () => {
   const tmp = createTempDir('obsidiary-s261-mcp-prompt-');
+  const restoreConfigEnv = isolateConfigEnv(tmp);
   const vaultPath = path.join(tmp, 'vault');
-  const cfg = resolveConfig({
-    vaultPath,
-    gitAutoSnapshot: false,
-    syncDshAgentsMd: false,
-    history: { backend: 'off' },
-    embedding: { provider: 'none' },
-  });
-  const service = new ObsidiaryService(cfg, undefined, {
-    asyncGit: false,
-    asyncEmbeddings: false,
-  });
-  service.initVault({ initGit: false });
-  const router = new WorkspaceVaultRouter(service);
-  const server = createObsidiaryMcpServer(service, { router });
-  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-  const client = new Client({ name: 'stage261-test-client', version: '0.1.0' });
+  let router: WorkspaceVaultRouter | undefined;
+  let server: ReturnType<typeof createObsidiaryMcpServer> | undefined;
+  let client: Client | undefined;
 
   try {
+    const cfg = resolveConfig({
+      vaultPath,
+      gitAutoSnapshot: false,
+      syncDshAgentsMd: false,
+      history: { backend: 'off' },
+      embedding: { provider: 'none' },
+    });
+    const service = new ObsidiaryService(cfg, undefined, {
+      asyncGit: false,
+      asyncEmbeddings: false,
+    });
+    service.initVault({ initGit: false });
+    router = new WorkspaceVaultRouter(service);
+    server = createObsidiaryMcpServer(service, { router });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    client = new Client({ name: 'stage261-test-client', version: '0.1.0' });
+
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
 
     // 1. Standard MCP Prompt `obsidiary` is advertised and returns clean 1-click instruction
@@ -604,9 +623,320 @@ test('Stage 26.1: MCP server exposes standard obsidiary prompt and cross-host MC
     assert.equal(first._meta?.ui?.preferredDisplayMode, 'fullscreen');
     assert.match(first.text ?? '', /Obsidiary Control Plane/);
   } finally {
-    await client.close().catch(() => undefined);
-    await server.close().catch(() => undefined);
-    router.close(true);
+    await client?.close().catch(() => undefined);
+    await server?.close().catch(() => undefined);
+    router?.close(true);
+    restoreConfigEnv();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Batch 2 H5 & H11: DSH panel enforces auth:required, loopback Host validation, timing-safe CSRF, safe live dsh refusal, and un-overridden syncDshAgentsMd', async () => {
+  // 1. Unit check loopback Host header validator
+  assert.equal(isLoopbackHostHeader('localhost'), true);
+  assert.equal(isLoopbackHostHeader('localhost:3000'), true);
+  assert.equal(isLoopbackHostHeader('127.0.0.1:4319'), true);
+  assert.equal(isLoopbackHostHeader('[::1]:3000'), true);
+  assert.equal(isLoopbackHostHeader('evil.com:3000'), false);
+  assert.equal(isLoopbackHostHeader('127.0.0.1.evil.com:3000'), false);
+  assert.equal(isLoopbackHostHeader('localhost.evil.com'), false);
+  assert.equal(isLoopbackHostHeader('localhost:notaport'), false);
+  assert.equal(isLoopbackHostHeader('localhost:99999'), false);
+  assert.equal(isLoopbackHostHeader(undefined), false);
+
+  const tmp = createTempDir('obsidiary-h5-h11-dsh-');
+  const prevCfgEnv = process.env.OBSIDIARY_CONFIG_PATH;
+  const prevNoOpen = process.env.OBSIDIARY_DISABLE_BROWSER_OPEN;
+  process.env.OBSIDIARY_CONFIG_PATH = path.join(tmp, 'config.json');
+  process.env.OBSIDIARY_DISABLE_BROWSER_OPEN = '1';
+
+  let server: http.Server | undefined;
+  const disposers: Array<() => void> = [];
+
+  try {
+    const vaultPath = path.join(tmp, 'vault');
+    const homeDir = path.join(tmp, 'home');
+    const dshHome = path.join(homeDir, '.dsh');
+    const claudeDesktopConfigPath = path.join(homeDir, 'Claude', 'claude_desktop_config.json');
+    fs.mkdirSync(path.join(dshHome, 'profiles', 'web'), { recursive: true });
+    fs.mkdirSync(path.dirname(claudeDesktopConfigPath), { recursive: true });
+    fs.writeFileSync(
+      path.join(dshHome, 'profiles', 'web', 'package.json'),
+      JSON.stringify({
+        name: 'dsh-profile-web',
+        private: true,
+        dependencies: { 'dsh-obsidiary': 'link:/opt/dsh-obsidiary' },
+        dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', 'dsh-obsidiary'] } },
+      }),
+      'utf8',
+    );
+    const cordisPath = path.join(dshHome, 'cordis.patch.yml');
+    fs.writeFileSync(cordisPath, '# existing\n[]\n', 'utf8');
+
+    // H11: Persist syncDshAgentsMd: true and gitAutoSnapshot: true (via history.backend = 'git')
+    saveUserConfig({
+      vaultPath,
+      gitAutoSnapshot: true,
+      syncDshAgentsMd: true,
+      history: { backend: 'git' },
+      embedding: { provider: 'none' },
+    });
+    const initCfg = resolveConfig({ vaultPath, gitAutoSnapshot: false, syncDshAgentsMd: false });
+    const initSvc = new ObsidiaryService(initCfg, undefined, { asyncGit: false, asyncEmbeddings: false });
+    initSvc.initVault({ initGit: false });
+    initSvc.close();
+
+    let dshRunnerCalls = 0;
+    const isolatedConnectEnv: ConnectEnvironment = {
+      homeDir,
+      dshHome,
+      geminiConfigDir: path.join(homeDir, '.gemini', 'config'),
+      agentsHomeDir: path.join(homeDir, '.agents'),
+      claudeDesktopConfigPath,
+      mcpEntryJs: path.resolve('dist/mcp.js'),
+      hookEntryJs: path.resolve('dist/hook-session-start.js'),
+      claudeHookEntryJs: path.resolve('dist/hook-claude-code.js'),
+      codexHookEntryJs: path.resolve('dist/hook-codex.js'),
+      dshBundleDir: path.resolve('packages/dsh-obsidiary'),
+      runDshPluginCommand: () => {
+        dshRunnerCalls++;
+        throw new Error('dsh plugin runner must NEVER be invoked from live DSH Web');
+      },
+    };
+
+    let registeredRoute: DshWebRouteLike | undefined;
+    const webHostCtx: DshPluginContext = {
+      systemPrompt: { section: () => undefined },
+      inject(deps, cb) {
+        if (deps.includes('webServer')) {
+          cb({
+            webServer: {
+              register(route) {
+                registeredRoute = route;
+                return () => {
+                  registeredRoute = undefined;
+                };
+              },
+            },
+            effect(fn) {
+              const d = fn();
+              if (typeof d === 'function') disposers.push(d);
+            },
+          });
+        }
+      },
+      on: () => undefined,
+      effect(fn) {
+        const d = fn();
+        if (typeof d === 'function') disposers.push(d);
+      },
+    };
+
+    applyDshPlugin(webHostCtx, {
+      vaultPath,
+      projectRoot: process.cwd(),
+      connectEnv: isolatedConnectEnv,
+    });
+
+    assert.ok(registeredRoute, 'webServer route must be registered');
+    assert.equal(registeredRoute.auth, 'required', 'H5: DSH panel route must explicitly set auth: required');
+
+    server = http.createServer((req, res) => {
+      if (!registeredRoute) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      void Promise.resolve(registeredRoute.handler(req, res));
+    });
+    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', () => resolve()));
+    const port = (server.address() as AddressInfo).port;
+    const base = `http://127.0.0.1:${port}`;
+
+    // Helper using http.request so we can send arbitrary Host headers (DNS rebinding simulation)
+    const rawHttpRequest = (opts: {
+      method: string;
+      reqPath: string;
+      headers?: Record<string, string>;
+      body?: string;
+    }): Promise<{ statusCode: number; body: string }> =>
+      new Promise((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: '127.0.0.1',
+            port,
+            method: opts.method,
+            path: opts.reqPath,
+            headers: opts.headers,
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+            res.on('end', () =>
+              resolve({
+                statusCode: res.statusCode ?? 0,
+                body: Buffer.concat(chunks).toString('utf8'),
+              }),
+            );
+          },
+        );
+        req.on('error', reject);
+        if (opts.body) req.write(opts.body);
+        req.end();
+      });
+
+    // 2. H5: Non-loopback Host header (DNS rebinding) rejected with 403 across GET and POST
+    for (const reqPath of ['/obsidiary-panel/health', '/obsidiary-panel/']) {
+      const evilHostRes = await rawHttpRequest({
+        method: 'GET',
+        reqPath,
+        headers: { Host: 'evil.com:3000' },
+      });
+      assert.equal(evilHostRes.statusCode, 403, `Expected 403 for evil Host on ${reqPath}`);
+      assert.match(evilHostRes.body, /Forbidden host header/i);
+    }
+
+    // Fetch valid CSRF token via loopback Host
+    const htmlRes = await fetch(`${base}/obsidiary-panel/`);
+    assert.equal(htmlRes.status, 200);
+    const htmlText = await htmlRes.text();
+    const csrfToken = htmlText.match(/<meta name="obsidiary-csrf" content="([a-f0-9]+)">/i)?.[1];
+    assert.ok(csrfToken, 'Expected injected CSRF token');
+
+    const evilPostHostRes = await rawHttpRequest({
+      method: 'POST',
+      reqPath: '/obsidiary-panel/api/action',
+      headers: {
+        Host: 'evil.com:3000',
+        'Content-Type': 'application/json',
+        'X-Obsidiary-Token': csrfToken,
+      },
+      body: JSON.stringify({ action: 'get_dashboard_state', params: {} }),
+    });
+    assert.equal(evilPostHostRes.statusCode, 403);
+    assert.match(evilPostHostRes.body, /Forbidden host header/i);
+
+    // 3. H5: Timing-safe CSRF rejects both mismatched-length and same-length wrong tokens
+    const wrongLenRes = await fetch(`${base}/obsidiary-panel/api/action`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Obsidiary-Token': 'short',
+        Origin: base,
+      },
+      body: JSON.stringify({ action: 'get_dashboard_state', params: {} }),
+    });
+    assert.equal(wrongLenRes.status, 403);
+
+    const sameLenWrongToken = (csrfToken[0] === 'a' ? 'b' : 'a') + csrfToken.slice(1);
+    const sameLenWrongRes = await fetch(`${base}/obsidiary-panel/api/action`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Obsidiary-Token': sameLenWrongToken,
+        Origin: base,
+      },
+      body: JSON.stringify({ action: 'get_dashboard_state', params: {} }),
+    });
+    assert.equal(sameLenWrongRes.status, 403);
+
+    // 4. H11: panelService preserves persisted syncDshAgentsMd: true and gitAutoSnapshot: true
+    const dashRes = await fetch(`${base}/obsidiary-panel/api/action`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Obsidiary-Token': csrfToken,
+        Origin: base,
+        'Sec-Fetch-Site': 'same-origin',
+      },
+      body: JSON.stringify({ action: 'get_dashboard_state', params: {} }),
+    });
+    assert.equal(dashRes.status, 200);
+    const dashJson = (await dashRes.json()) as {
+      ok: boolean;
+      data: { config: { syncDshAgentsMd: boolean; gitAutoSnapshot: boolean } };
+    };
+    assert.equal(dashJson.ok, true);
+    assert.equal(
+      dashJson.data.config.syncDshAgentsMd,
+      true,
+      'H11: DSH panelService must preserve persisted syncDshAgentsMd: true instead of forcing false',
+    );
+    assert.equal(
+      dashJson.data.config.gitAutoSnapshot,
+      true,
+      'H11: DSH panelService must preserve persisted gitAutoSnapshot: true instead of forcing false',
+    );
+
+    // 5. H5: run_connect targeting ['dsh', 'claude-desktop'] refuses live dsh self-mutation without blocking while non-dsh succeeds
+    const tConnect = Date.now();
+    const connectRes = await fetch(`${base}/obsidiary-panel/api/action`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Obsidiary-Token': csrfToken,
+        Origin: base,
+        'Sec-Fetch-Site': 'same-origin',
+      },
+      body: JSON.stringify({
+        action: 'run_connect',
+        params: { targets: ['dsh', 'claude-desktop'] },
+      }),
+    });
+    const connectMs = Date.now() - tConnect;
+    assert.equal(connectRes.status, 200);
+    assert.ok(connectMs < 1500, `Live DSH Web connect guard must return immediately, took ${connectMs}ms`);
+    assert.equal(dshRunnerCalls, 0, 'dsh plugin runner must NOT be called inside DSH Web');
+    const connectJson = (await connectRes.json()) as {
+      ok: boolean;
+      data: { reports: Array<{ target: string; status: string; notes: string[] }> };
+    };
+    const dshConnectReport = connectJson.data.reports.find((r) => r.target === 'dsh')!;
+    const cdConnectReport = connectJson.data.reports.find((r) => r.target === 'claude-desktop')!;
+    assert.equal(dshConnectReport.status, 'skipped');
+    assert.ok(
+      dshConnectReport.notes.some((n) => n.includes('obsidiary connect --target dsh')),
+      `Expected manual CLI note, got: ${JSON.stringify(dshConnectReport.notes)}`,
+    );
+    assert.equal(fs.readFileSync(cordisPath, 'utf8'), '# existing\n[]\n', 'cordis.patch.yml must stay untouched');
+    assert.equal(cdConnectReport.status, 'applied', 'Non-dsh targets must still succeed normally');
+    assert.equal(fs.existsSync(claudeDesktopConfigPath), true);
+
+    // 6. H5: disconnect_agents targeting ['dsh'] also refuses live self-mutation without blocking
+    const disconnectRes = await fetch(`${base}/obsidiary-panel/api/action`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Obsidiary-Token': csrfToken,
+        Origin: base,
+        'Sec-Fetch-Site': 'same-origin',
+      },
+      body: JSON.stringify({
+        action: 'disconnect_agents',
+        params: { targets: ['dsh'] },
+      }),
+    });
+    assert.equal(disconnectRes.status, 200);
+    assert.equal(dshRunnerCalls, 0);
+    const disconnectJson = (await disconnectRes.json()) as {
+      ok: boolean;
+      data: { reports: Array<{ target: string; status: string; notes: string[] }> };
+    };
+    const dshDisconnectReport = disconnectJson.data.reports.find((r) => r.target === 'dsh')!;
+    assert.equal(dshDisconnectReport.status, 'skipped');
+    assert.ok(
+      dshDisconnectReport.notes.some((n) => n.includes('obsidiary disconnect --target dsh')),
+      `Expected manual disconnect CLI note, got: ${JSON.stringify(dshDisconnectReport.notes)}`,
+    );
+  } finally {
+    for (const d of disposers) d();
+    if (server) {
+      await new Promise<void>((resolve) => server!.close(() => resolve()));
+    }
+    if (prevCfgEnv === undefined) delete process.env.OBSIDIARY_CONFIG_PATH;
+    else process.env.OBSIDIARY_CONFIG_PATH = prevCfgEnv;
+    if (prevNoOpen === undefined) delete process.env.OBSIDIARY_DISABLE_BROWSER_OPEN;
+    else process.env.OBSIDIARY_DISABLE_BROWSER_OPEN = prevNoOpen;
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

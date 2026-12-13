@@ -4,7 +4,9 @@ import {
   formatLocalDate,
   formatLocalIsoTimestamp,
   getUserConfigPath,
+  isLocalEndpointUrl,
   parseMemoryTarget,
+  resolveConfig,
   resolveEffectiveConfigForVaultPath,
   toForwardSlash,
   toMemoryUri,
@@ -62,6 +64,7 @@ import {
   type RelationType,
   type SaveMemoryInput,
   type SaveMemoryResult,
+  type StructuredObservationInput,
   type UpdateMemoryInput,
 } from '../types.js';
 import {
@@ -170,6 +173,7 @@ export class ObsidiaryService {
   database: ObsidiaryDatabase;
   embeddingProvider: EmbeddingProvider;
   private readonly customEmbeddingProvider: boolean;
+  private readonly tracksGlobalVaultPath: boolean;
   private readonly asyncGit: boolean;
   private readonly asyncEmbeddings: boolean;
   private gitQueue: GitSnapshotQueue;
@@ -188,6 +192,10 @@ export class ObsidiaryService {
   ) {
     this.config = config;
     this.customEmbeddingProvider = Boolean(embeddingProvider);
+    this.tracksGlobalVaultPath =
+      !config.workspaceVaultSlug &&
+      toForwardSlash(path.resolve(config.vaultPath)).toLowerCase() ===
+        toForwardSlash(path.resolve(resolveConfig().vaultPath)).toLowerCase();
     this.embeddingProvider = embeddingProvider ?? createEmbeddingProviderFromConfig(config);
     this.asyncGit = options?.asyncGit ?? true;
     this.asyncEmbeddings = options?.asyncEmbeddings ?? this.asyncGit;
@@ -206,7 +214,11 @@ export class ObsidiaryService {
    * without restarting the live MCP Server or local Control Plane process.
    */
   reloadConfig(nextConfig?: ObsidiaryConfig): ObsidiaryConfig {
-    const updated = nextConfig ?? resolveEffectiveConfigForVaultPath(this.config.vaultPath);
+    const updated =
+      nextConfig ??
+      (this.tracksGlobalVaultPath
+        ? resolveConfig()
+        : resolveEffectiveConfigForVaultPath(this.config.vaultPath));
     this.embeddingQueue.cancel();
     try {
       this.gitQueue.flushSync();
@@ -242,6 +254,10 @@ export class ObsidiaryService {
     }
     this.lastUserConfigSnapshot = readUserConfigSnapshot();
     return updated;
+  }
+
+  private toUri(relPath: string): string {
+    return toMemoryUri(relPath, this.config.workspaceVaultSlug);
   }
 
   private isSqliteHistoryEnabled(): boolean {
@@ -315,12 +331,37 @@ export class ObsidiaryService {
     this.database.close();
   }
 
+  private isEmbeddingProviderLocal(): boolean {
+    const provider = this.embeddingProvider as EmbeddingProvider & { isLocal?: () => boolean };
+    if (typeof provider.isLocal === 'function') {
+      return provider.isLocal();
+    }
+    if (!this.config.embedding.enabled || this.config.embedding.provider === 'none') {
+      return true;
+    }
+    return isLocalEndpointUrl(this.config.embedding.baseUrl);
+  }
+
+  private isDreamTargetRemote(): boolean {
+    const llm = this.config.dream.llm;
+    if (!llm?.baseUrl?.trim() || !llm.model?.trim()) {
+      return false;
+    }
+    const mainLocal = isLocalEndpointUrl(llm.baseUrl);
+    const fastLocal = llm.fastBaseUrl?.trim() ? isLocalEndpointUrl(llm.fastBaseUrl) : mainLocal;
+    return !mainLocal || !fastLocal;
+  }
+
   private queueNoteEmbedding(noteId: string, visibility: MemoryFrontmatter['visibility']): void {
-    if (!this.asyncEmbeddings) return;
     if (visibility === 'private') {
       deleteEmbeddingsForNote(this.database, noteId);
       return;
     }
+    if (visibility === 'local-only' && !this.isEmbeddingProviderLocal()) {
+      deleteEmbeddingsForNote(this.database, noteId);
+      return;
+    }
+    if (!this.asyncEmbeddings) return;
     this.embeddingQueue.enqueue(noteId);
   }
 
@@ -495,7 +536,9 @@ export class ObsidiaryService {
       .prepare('SELECT value FROM meta_info WHERE key = ?')
       .get('last_dream_at') as { value: string } | undefined;
     const dailyRow = this.database.db
-      .prepare("SELECT COUNT(*) AS cnt FROM notes WHERE LOWER(rel_path) LIKE '00-inbox/daily/%' AND status = 'active'")
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM notes WHERE LOWER(rel_path) LIKE '00-inbox/daily/%' AND status = 'active' AND visibility != 'private'",
+      )
       .get() as { cnt: number } | undefined;
     const daysSinceDream = lastDreamRow ? computeStaleDays(lastDreamRow.value) : 0;
     const dailyPending = dailyRow?.cnt ?? 0;
@@ -534,7 +577,7 @@ export class ObsidiaryService {
           project: matched.project,
           notes: projRows.map((r) => ({
             id: r.id,
-            uri: toMemoryUri(r.rel_path),
+            uri: this.toUri(r.rel_path),
             title: r.title,
             summary: r.summary,
             relPath: r.rel_path,
@@ -570,7 +613,7 @@ export class ObsidiaryService {
           domain: params.domain,
           notes: domRows.map((r) => ({
             id: r.id,
-            uri: toMemoryUri(r.rel_path),
+            uri: this.toUri(r.rel_path),
             title: r.title,
             summary: r.summary,
             relPath: r.rel_path,
@@ -902,6 +945,7 @@ export class ObsidiaryService {
     }
 
     const lower = parsed.value.toLowerCase();
+    const escapedLower = lower.replace(/[\\%_]/g, (ch) => `\\${ch}`);
     return (
       (db.prepare('SELECT * FROM notes WHERE title_lower = ?').get(lower) as unknown as
         | RawDbNote
@@ -910,8 +954,8 @@ export class ObsidiaryService {
         | RawDbNote
         | undefined) ??
       (db
-        .prepare('SELECT * FROM notes WHERE LOWER(rel_path) LIKE ? LIMIT 1')
-        .get(`%/${lower}.md`) as unknown as RawDbNote | undefined)
+        .prepare("SELECT * FROM notes WHERE LOWER(rel_path) LIKE ? ESCAPE '\\' LIMIT 1")
+        .get(`%/${escapedLower}.md`) as unknown as RawDbNote | undefined)
     );
   }
 
@@ -979,7 +1023,7 @@ export class ObsidiaryService {
       accessedIds.push(row.id);
       found.push({
         id: parsed.meta.id,
-        uri: toMemoryUri(parsed.relPath),
+        uri: this.toUri(parsed.relPath),
         title: parsed.meta.title,
         relPath: parsed.relPath,
         contentHash: parsed.contentHash,
@@ -1091,8 +1135,12 @@ export class ObsidiaryService {
     return matches.slice(0, 5);
   }
 
-  saveMemory(input: SaveMemoryInput): SaveMemoryResult {
+  saveMemory(
+    input: SaveMemoryInput,
+    options?: { includePrivate?: boolean },
+  ): SaveMemoryResult {
     this.ensureSynced(false);
+    const includePrivate = Boolean(options?.includePrivate);
     const now = formatLocalIsoTimestamp();
     const mode = input.mode ?? 'upsert';
     const cleanTitle = input.title.trim();
@@ -1148,9 +1196,14 @@ export class ObsidiaryService {
       .get(targetRelPath) as unknown as RawDbNote | undefined;
 
     const existingRow = mode === 'create' ? undefined : existingByTitle ?? existingByPath;
+    if (existingRow && !includePrivate && existingRow.visibility === 'private') {
+      throw new Error(`Refusing to modify private memory: ${cleanTitle}`);
+    }
 
     const effectiveVisibility = input.visibility ?? existingRow?.visibility ?? 'shared';
-    const linkResolver = this.buildObsidianLinkResolver(effectiveVisibility === 'private');
+    const linkResolver = this.buildObsidianLinkResolver(
+      includePrivate && effectiveVisibility === 'private',
+    );
     const normalizedRelations: MemoryRelation[] = this.canonicalizeRelationsList(
       (input.relations ?? []).map((r) => {
         const parsedLink = parseWikilink(r.target);
@@ -1311,7 +1364,7 @@ export class ObsidiaryService {
     return {
       action,
       id: written.meta.id,
-      uri: toMemoryUri(written.relPath),
+      uri: this.toUri(written.relPath),
       relPath: written.relPath,
       title: written.meta.title,
       similarNotes,
@@ -1355,7 +1408,10 @@ export class ObsidiaryService {
     return moved;
   }
 
-  updateMemory(input: UpdateMemoryInput): {
+  updateMemory(
+    input: UpdateMemoryInput,
+    options?: { includePrivate?: boolean },
+  ): {
     id: string;
     uri: string;
     relPath: string;
@@ -1367,9 +1423,13 @@ export class ObsidiaryService {
     gitSnapshotQueued?: boolean;
   } {
     this.ensureSynced(false);
+    const includePrivate = Boolean(options?.includePrivate);
     const row = this.resolveTargetNoteRow(input.target);
     if (!row) {
       throw new Error(`Memory not found: ${input.target}`);
+    }
+    if (!includePrivate && row.visibility === 'private') {
+      throw new Error(`Refusing to update private memory: ${input.target}`);
     }
     const parsed = readParsedNote(this.config.vaultPath, row.rel_path);
     if (!parsed) {
@@ -1503,12 +1563,19 @@ export class ObsidiaryService {
     if (input.verified) nextMeta.verified_at = now;
 
     // Bi-temporal non-destructive invalidation (Zep / Graphiti style)
-    const updateLinkResolver = this.buildObsidianLinkResolver(nextMeta.visibility === 'private');
+    const updateLinkResolver = this.buildObsidianLinkResolver(
+      includePrivate && nextMeta.visibility === 'private',
+    );
     if (nextMeta.relations && nextMeta.relations.length > 0) {
       nextMeta.relations = this.canonicalizeRelationsList(nextMeta.relations, updateLinkResolver);
     }
     if (input.supersededBy) {
       const targetRow = this.resolveTargetNoteRow(input.supersededBy);
+      if (targetRow && !includePrivate && targetRow.visibility === 'private') {
+        throw new Error(
+          `Refusing to reference private memory as superseded_by: ${input.supersededBy}`,
+        );
+      }
       const formattedSuperseded = targetRow
         ? updateLinkResolver.resolveRow(targetRow)
         : { target: normalizeWikilinkTarget(input.supersededBy) };
@@ -1567,7 +1634,7 @@ export class ObsidiaryService {
 
     return {
       id: written.meta.id,
-      uri: toMemoryUri(written.relPath),
+      uri: this.toUri(written.relPath),
       relPath: written.relPath,
       title: written.meta.title,
       status: written.meta.status,
@@ -1645,7 +1712,7 @@ export class ObsidiaryService {
     if (!changed) {
       return {
         id: parsed.meta.id,
-        uri: toMemoryUri(parsed.relPath),
+        uri: this.toUri(parsed.relPath),
         relPath: parsed.relPath,
         title: parsed.meta.title,
         changed: false,
@@ -1693,7 +1760,7 @@ export class ObsidiaryService {
 
     return {
       id: written.meta.id,
-      uri: toMemoryUri(written.relPath),
+      uri: this.toUri(written.relPath),
       relPath: written.relPath,
       title: written.meta.title,
       changed: true,
@@ -1706,9 +1773,12 @@ export class ObsidiaryService {
    * True deduplication for synonymous duplicates (`MERGE`):
    * atomically merges loser's unique tags, anchors, workspace_paths, relations, and observations
    * into winner (with private guard + CAS optimistic locking), writes winner FIRST,
-   * and ONLY after winner is safely persisted deletes the redundant loser file (backed by Git).
+   * and ONLY after winner is safely persisted archives (when `archiveLoser: true`, e.g. automated Dream)
+   * or deletes the redundant loser file (backed by history/Git).
    */
-  mergeMemories(input: MergeMemoriesInput): MergeMemoriesResult {
+  mergeMemories(
+    input: MergeMemoriesInput & { archiveLoser?: boolean },
+  ): MergeMemoriesResult & { archivedLoserRelPath?: string } {
     this.ensureSynced(false);
     const winnerRow = this.resolveTargetNoteRow(input.winner);
     if (!winnerRow) throw new Error(`Winner memory not found: ${input.winner}`);
@@ -1741,15 +1811,28 @@ export class ObsidiaryService {
       );
     }
 
-    // Carry over explicit addObservations OR any structured observations present on loser
-    const obsToMerge =
-      input.addObservations && input.addObservations.length > 0
-        ? input.addObservations
-        : parsedLoser.observations.map((o) => ({
-            category: o.category,
-            text: o.text,
-            tags: o.tags,
-          }));
+    // Carry over explicit addObservations AND preserve any structured observations on loser not already covered
+    const loserObservations: StructuredObservationInput[] = parsedLoser.observations.map((o) => ({
+      category: o.category,
+      text: o.text,
+      ...(o.tags.length > 0 ? { tags: o.tags } : {}),
+    }));
+    const obsToMerge: StructuredObservationInput[] = [];
+    const seenObsTexts: string[] = [];
+    for (const obs of [...(input.addObservations ?? []), ...loserObservations]) {
+      const normText = obs.text.trim().toLowerCase();
+      if (!normText) continue;
+      const alreadyCovered = seenObsTexts.some(
+        (existing) =>
+          existing === normText ||
+          (normText.length >= 6 && existing.includes(normText)) ||
+          (existing.length >= 6 && normText.includes(existing)),
+      );
+      if (!alreadyCovered) {
+        seenObsTexts.push(normText);
+        obsToMerge.push(obs);
+      }
+    }
 
     const patched = patchMarkdownObservations(parsedWinner.body, {
       addObservations: obsToMerge,
@@ -1811,7 +1894,7 @@ export class ObsidiaryService {
       mergeLinkResolver.resolve,
     );
 
-    // Step 1: Atomically persist winner FIRST (never delete loser if winner write fails!)
+    // Step 1: Atomically persist winner FIRST (never remove/archive loser if winner write fails!)
     const writtenWinner = writeNoteAtomic(
       this.config,
       parsedWinner.relPath,
@@ -1821,10 +1904,25 @@ export class ObsidiaryService {
     upsertSingleNoteInDb(this.database, writtenWinner, parsedWinner.meta.id);
     this.queueNoteEmbedding(writtenWinner.meta.id, writtenWinner.meta.visibility);
 
-    // Step 2: Safely remove redundant loser file & index/embedding entries
-    deleteNoteFile(this.config, parsedLoser.relPath);
-    removeSingleNoteInDb(this.database, parsedLoser.meta.id);
-    deleteEmbeddingsForNote(this.database, parsedLoser.meta.id);
+    // Step 2: Archive (automated Dream) or delete (manual dedup) redundant loser file & clear embeddings
+    let archivedLoserRelPath: string | undefined;
+    let loserAfterContent: string | null = null;
+    if (input.archiveLoser) {
+      const archivedLoser = this.moveToArchiveFolder({
+        relPath: parsedLoser.relPath,
+        noteId: parsedLoser.meta.id,
+        nextStatus: 'archived',
+        sourceAgent: input.sourceAgent,
+        now,
+      });
+      archivedLoserRelPath = archivedLoser.relPath;
+      loserAfterContent = archivedLoser.raw;
+      deleteEmbeddingsForNote(this.database, parsedLoser.meta.id);
+    } else {
+      deleteNoteFile(this.config, parsedLoser.relPath);
+      removeSingleNoteInDb(this.database, parsedLoser.meta.id);
+      deleteEmbeddingsForNote(this.database, parsedLoser.meta.id);
+    }
 
     this.refreshHotIndex();
     this.recordHistoryRevision({
@@ -1840,13 +1938,15 @@ export class ObsidiaryService {
     });
     this.recordHistoryRevision({
       noteId: parsedLoser.meta.id,
-      relPath: parsedLoser.relPath,
+      relPath: archivedLoserRelPath ?? parsedLoser.relPath,
       title: parsedLoser.meta.title,
       action: 'merge_loser',
-      message: `memory(merge-removed): 已并入「${writtenWinner.meta.title}」并移除冗余副本`,
+      message: archivedLoserRelPath
+        ? `memory(merge-archived): 已并入「${writtenWinner.meta.title}」并归档至 ${archivedLoserRelPath}`
+        : `memory(merge-removed): 已并入「${writtenWinner.meta.title}」并移除冗余副本`,
       sourceAgent: input.sourceAgent ?? 'agent',
       beforeContent: parsedLoser.raw,
-      afterContent: null,
+      afterContent: loserAfterContent,
       visibility: parsedLoser.meta.visibility,
     });
     const snap = this.captureGitSnapshot(
@@ -1856,12 +1956,13 @@ export class ObsidiaryService {
     return {
       action: 'merged',
       winnerId: writtenWinner.meta.id,
-      winnerUri: toMemoryUri(writtenWinner.relPath),
+      winnerUri: this.toUri(writtenWinner.relPath),
       winnerRelPath: writtenWinner.relPath,
       winnerTitle: writtenWinner.meta.title,
       removedLoserId: parsedLoser.meta.id,
       removedLoserRelPath: parsedLoser.relPath,
       removedLoserTitle: parsedLoser.meta.title,
+      ...(archivedLoserRelPath ? { archivedLoserRelPath } : {}),
       changesApplied,
       consolidationCount: writtenWinner.meta.consolidation_count ?? 1,
       hotIndexSynced: true,
@@ -1909,7 +2010,7 @@ export class ObsidiaryService {
       return {
         action: 'archived',
         id: moved.meta.id,
-        uri: toMemoryUri(moved.relPath),
+        uri: this.toUri(moved.relPath),
         relPath: row.rel_path,
         archivedRelPath: moved.relPath,
         title: moved.meta.title,
@@ -1937,7 +2038,7 @@ export class ObsidiaryService {
     return {
       action: 'deleted',
       id: row.id,
-      uri: toMemoryUri(row.rel_path),
+      uri: this.toUri(row.rel_path),
       relPath: row.rel_path,
       title: row.title,
       hotIndexSynced: true,
@@ -1945,13 +2046,17 @@ export class ObsidiaryService {
     };
   }
 
-  linkMemories(params: {
-    from: string;
-    to: string;
-    relationType: RelationType;
-    action?: 'add' | 'remove';
-    sourceAgent?: string;
-  }): {
+  linkMemories(
+    params: {
+      from: string;
+      to: string;
+      relationType: RelationType;
+      action?: 'add' | 'remove';
+      sourceAgent?: string;
+      includePrivate?: boolean;
+    },
+    options?: { includePrivate?: boolean },
+  ): {
     fromId: string;
     fromTitle: string;
     toTarget: string;
@@ -1960,13 +2065,22 @@ export class ObsidiaryService {
     action: 'add' | 'remove';
   } {
     this.ensureSynced(false);
+    const includePrivate = Boolean(options?.includePrivate ?? params.includePrivate);
     const fromRow = this.resolveTargetNoteRow(params.from);
     if (!fromRow) throw new Error(`Source memory not found: ${params.from}`);
+    if (!includePrivate && fromRow.visibility === 'private') {
+      throw new Error(`Refusing to link private memory: ${params.from}`);
+    }
     const parsedFrom = readParsedNote(this.config.vaultPath, fromRow.rel_path);
     if (!parsedFrom) throw new Error(`Source file missing: ${fromRow.rel_path}`);
 
     const toRow = this.resolveTargetNoteRow(params.to);
-    const linkResolver = this.buildObsidianLinkResolver(parsedFrom.meta.visibility === 'private');
+    if (toRow && !includePrivate && toRow.visibility === 'private') {
+      throw new Error(`Refusing to link to private memory: ${params.to}`);
+    }
+    const linkResolver = this.buildObsidianLinkResolver(
+      includePrivate && parsedFrom.meta.visibility === 'private',
+    );
     const canonicalTo = toRow
       ? linkResolver.resolveRow(toRow)
       : { target: normalizeWikilinkTarget(params.to) };
@@ -2124,7 +2238,7 @@ export class ObsidiaryService {
           const n = noteMap.get(id)!;
           return {
             id: n.id,
-            uri: toMemoryUri(n.rel_path),
+            uri: this.toUri(n.rel_path),
             title: n.title,
             domain: n.domain,
             type: n.type,
@@ -2150,7 +2264,7 @@ export class ObsidiaryService {
       return {
         center: {
           id: c.id,
-          uri: toMemoryUri(c.rel_path),
+          uri: this.toUri(c.rel_path),
           title: c.title,
           domain: c.domain,
           type: c.type,
@@ -2170,7 +2284,7 @@ export class ObsidiaryService {
     const topNodes = filteredNotes
       .map((n) => ({
         id: n.id,
-        uri: toMemoryUri(n.rel_path),
+        uri: this.toUri(n.rel_path),
         title: n.title,
         domain: n.domain,
         type: n.type,
@@ -2225,6 +2339,9 @@ export class ObsidiaryService {
     const entryLine = `- ${timeStr} ${domainTag}${canonicalLogContent}${extraTags ? ` ${extraTags}` : ''}${agentBadge ? ` ${agentBadge}` : ''}`;
 
     const existing = readParsedNote(this.config.vaultPath, relPath);
+    if (existing && existing.meta.visibility === 'private') {
+      throw new Error(`Refusing to append to private daily log: ${relPath}`);
+    }
     let written;
     if (existing) {
       const nextMeta: MemoryFrontmatter = {
@@ -2268,13 +2385,15 @@ export class ObsidiaryService {
       visibility: written.meta.visibility,
     });
     this.captureGitSnapshot(`memory(log): ${relPath}`);
-    return { relPath, uri: toMemoryUri(relPath), date: today };
+    return { relPath, uri: this.toUri(relPath), date: today };
   }
 
   checkDreamGate(options?: DreamGateOptions): DreamGateCheckResult {
+    const excludeLocalOnly = options?.excludeLocalOnly ?? this.isDreamTargetRemote();
     // Run cheapest time_gate & scan_throttle checks before touching disk
     const fastCheck = evaluateDreamGate(this.config.vaultPath, this.database, {
       ...options,
+      excludeLocalOnly,
       recordScanThrottle: false,
     });
     if (
@@ -2288,23 +2407,29 @@ export class ObsidiaryService {
 
     // Time/throttle gates passed: sync vault deltas so external Obsidian edits count toward signal_gate
     this.ensureSynced(false);
-    return evaluateDreamGate(this.config.vaultPath, this.database, options);
+    return evaluateDreamGate(this.config.vaultPath, this.database, {
+      ...options,
+      excludeLocalOnly,
+    });
   }
 
   private queryDreamFtsCandidates(
     note: RawDbNote,
     noteMap: Map<string, RawDbNote>,
-    options: { sameDomainOnly: boolean; limit: number },
+    options: { sameDomainOnly: boolean; limit: number; excludeLocalOnly?: boolean },
   ): RawDbNote[] {
     const ftsQuery = buildUnicodeFtsQuery(`${note.title} ${note.summary} ${note.body.slice(0, 240)}`);
     if (!ftsQuery) return [];
+    const visibilityClause = options.excludeLocalOnly
+      ? "n.visibility NOT IN ('private', 'local-only')"
+      : "n.visibility != 'private'";
     try {
       const sql = options.sameDomainOnly
         ? `
           SELECT n.id
           FROM notes_fts f
           JOIN notes n ON n.id = f.note_id
-          WHERE notes_fts MATCH ? AND n.domain = ? AND n.status = 'active' AND n.visibility != 'private' AND n.id != ?
+          WHERE notes_fts MATCH ? AND n.domain = ? AND n.status = 'active' AND ${visibilityClause} AND n.id != ?
           ORDER BY bm25(notes_fts, 5.0, 3.0, 2.5, 2.0, 1.0) ASC
           LIMIT ?
         `
@@ -2312,7 +2437,7 @@ export class ObsidiaryService {
           SELECT n.id
           FROM notes_fts f
           JOIN notes n ON n.id = f.note_id
-          WHERE notes_fts MATCH ? AND n.status = 'active' AND n.visibility != 'private' AND n.id != ?
+          WHERE notes_fts MATCH ? AND n.status = 'active' AND ${visibilityClause} AND n.id != ?
           ORDER BY bm25(notes_fts, 5.0, 3.0, 2.5, 2.0, 1.0) ASC
           LIMIT ?
         `;
@@ -2342,6 +2467,7 @@ export class ObsidiaryService {
     applySafe?: boolean;
     autoForget?: boolean;
     respectGate?: boolean;
+    externalLockHeld?: boolean;
     clearPending?: boolean;
     scope?: 'incremental' | 'full';
     minHours?: number;
@@ -2353,6 +2479,7 @@ export class ObsidiaryService {
     staleDaysThreshold?: number;
     dailyExpireDays?: number;
     dormantExpireDays?: number;
+    excludeLocalOnly?: boolean;
     nowMs?: number;
   }): DreamReport {
     const startedAt = Date.now();
@@ -2360,6 +2487,8 @@ export class ObsidiaryService {
     const applySafe = Boolean(options?.applySafe);
     const autoForget = options?.autoForget ?? applySafe;
     const respectGate = Boolean(options?.respectGate);
+    const externalLockHeld = Boolean(options?.externalLockHeld);
+    const excludeLocalOnly = options?.excludeLocalOnly ?? this.isDreamTargetRemote();
     const staleThreshold = options?.staleDaysThreshold ?? 30;
     const dailyExpireDays = options?.dailyExpireDays ?? 14;
     const dormantExpireDays = options?.dormantExpireDays ?? 90;
@@ -2377,6 +2506,8 @@ export class ObsidiaryService {
         minChangedNotes: options?.minChangedNotes,
         minPendingDaily: options?.minPendingDaily,
         quiescenceSeconds: options?.quiescenceSeconds,
+        excludeLocalOnly,
+        skipLockCheck: externalLockHeld,
         nowMs,
       });
 
@@ -2424,58 +2555,60 @@ export class ObsidiaryService {
         };
       }
 
-      lockHandle = acquireDreamLock(this.config.vaultPath, this.database, { nowMs });
-      if (!lockHandle) {
-        const busyGate: DreamGateCheckResult = {
-          ...gateResult,
-          eligible: false,
-          blockedBy: 'lock_busy',
-          reason: '已有 Dream 进程正在运行，跳过并发执行',
-        };
-        return {
-          generatedAt: formatLocalIsoTimestamp(new Date(nowMs)),
-          vaultPath: this.config.vaultPath,
-          skipped: true,
-          scope: 'incremental',
-          durationMs: Date.now() - startedAt,
-          ...(busyGate.lastDreamAt
-            ? {
-                lastDreamAt: busyGate.lastDreamAt,
-                daysSinceLastDream: computeStaleDays(busyGate.lastDreamAt, nowMs),
-              }
-            : {}),
-          gate: busyGate,
-          stats: {
-            totalNotes: 0,
-            activeNotes: 0,
-            supersededNotes: 0,
-            archivedNotes: 0,
-            privateNotes: 0,
-            totalEdges: 0,
-            byDomain: {},
-            byType: {},
-          },
-          inboxDailyPending: [],
-          orphanNotes: [],
-          brokenLinks: [],
-          duplicateCandidates: [],
-          staleNotes: [],
-          relativeDateWarnings: [],
-          forgetCandidates: [],
-          forgettingApplied: [],
-          deltaBrief: {
-            needsSemanticLlm: false,
+      if (!externalLockHeld) {
+        lockHandle = acquireDreamLock(this.config.vaultPath, this.database, { nowMs });
+        if (!lockHandle) {
+          const busyGate: DreamGateCheckResult = {
+            ...gateResult,
+            eligible: false,
+            blockedBy: 'lock_busy',
+            reason: '已有 Dream 进程正在运行，跳过并发执行',
+          };
+          return {
+            generatedAt: formatLocalIsoTimestamp(new Date(nowMs)),
+            vaultPath: this.config.vaultPath,
+            skipped: true,
             scope: 'incremental',
-            dirtyNotesScanned: 0,
-            workItems: [],
-            overflowCounts: { daily: 0, duplicates: 0, relativeDates: 0, stale: 0, orphans: 0 },
-            estimatedLlmInputChars: 0,
-          },
-          safeActionsApplied: [],
-        };
-      }
-      if (lockHandle.staleReclaimed) {
-        safeActionsApplied.push('Reclaimed stale/dead-PID .dream.lock before starting Dream cycle.');
+            durationMs: Date.now() - startedAt,
+            ...(busyGate.lastDreamAt
+              ? {
+                  lastDreamAt: busyGate.lastDreamAt,
+                  daysSinceLastDream: computeStaleDays(busyGate.lastDreamAt, nowMs),
+                }
+              : {}),
+            gate: busyGate,
+            stats: {
+              totalNotes: 0,
+              activeNotes: 0,
+              supersededNotes: 0,
+              archivedNotes: 0,
+              privateNotes: 0,
+              totalEdges: 0,
+              byDomain: {},
+              byType: {},
+            },
+            inboxDailyPending: [],
+            orphanNotes: [],
+            brokenLinks: [],
+            duplicateCandidates: [],
+            staleNotes: [],
+            relativeDateWarnings: [],
+            forgetCandidates: [],
+            forgettingApplied: [],
+            deltaBrief: {
+              needsSemanticLlm: false,
+              scope: 'incremental',
+              dirtyNotesScanned: 0,
+              workItems: [],
+              overflowCounts: { daily: 0, duplicates: 0, relativeDates: 0, stale: 0, orphans: 0 },
+              estimatedLlmInputChars: 0,
+            },
+            safeActionsApplied: [],
+          };
+        }
+        if (lockHandle.staleReclaimed) {
+          safeActionsApplied.push('Reclaimed stale/dead-PID .dream.lock before starting Dream cycle.');
+        }
       }
     }
 
@@ -2541,7 +2674,7 @@ export class ObsidiaryService {
           connectedIds.add(e.dst_id);
         } else {
           const src = noteMap.get(e.src_id);
-          if (src && src.status === 'active') {
+          if (src && src.status === 'active' && src.visibility !== 'private') {
             brokenLinks.push({
               sourceId: src.id,
               sourceTitle: src.title,
@@ -2617,11 +2750,24 @@ export class ObsidiaryService {
         const nowIso = formatLocalIsoTimestamp(new Date(nowMs));
         for (const c of forgetCandidates) {
           try {
+            const beforeParsed = readParsedNote(this.config.vaultPath, c.relPath);
             const moved = this.moveToArchiveFolder({
               relPath: c.relPath,
               noteId: c.id,
               nextStatus: c.reason === 'superseded_cleanup' ? 'superseded' : 'archived',
               now: nowIso,
+            });
+            deleteEmbeddingsForNote(this.database, c.id);
+            this.recordHistoryRevision({
+              noteId: c.id,
+              relPath: c.relPath,
+              title: c.title,
+              action: 'archive',
+              message: `dream(auto-forget): ${c.reason} -> ${moved.relPath}`,
+              sourceAgent: 'dream-worker',
+              visibility: beforeParsed?.meta.visibility ?? 'shared',
+              beforeContent: beforeParsed?.raw,
+              afterContent: moved.raw,
             });
             forgettingApplied.push({
               id: c.id,
@@ -2647,11 +2793,14 @@ export class ObsidiaryService {
 
       const forgottenIds = new Set(forgettingApplied.map((f) => f.id));
 
-      // Phase 2: Gather remaining unpromoted inbox/daily pending items (excludes capture drafts & already-promoted hashes)
+      // Phase 2: Gather remaining unpromoted inbox/daily pending items (excludes capture drafts, private, local-only when remote, & already-promoted hashes)
       const inboxDailyPending = notes
         .filter((n) => {
           const lower = n.rel_path.toLowerCase();
           if (forgottenIds.has(n.id) || n.status !== 'active') return false;
+          if (n.visibility === 'private' || (excludeLocalOnly && n.visibility === 'local-only')) {
+            return false;
+          }
           if (!lower.startsWith('00-inbox/') || lower.startsWith('00-inbox/captures/')) return false;
           if (isDailyAlreadyPromoted(this.database, n.rel_path, n.content_hash)) return false;
           return true;
@@ -2668,6 +2817,7 @@ export class ObsidiaryService {
           !forgottenIds.has(n.id) &&
           n.status === 'active' &&
           n.visibility !== 'private' &&
+          (!excludeLocalOnly || n.visibility !== 'local-only') &&
           !n.rel_path.toLowerCase().startsWith('00-inbox/') &&
           n.rel_path.toLowerCase() !== 'welcome.md',
       );
@@ -2690,9 +2840,9 @@ export class ObsidiaryService {
         return cached;
       };
 
-      // Optional 0ms in-memory V2 semantic vector cache (zero HTTP calls during Dream L1)
+      // Optional 0ms in-memory V2 semantic vector cache (zero HTTP calls during Dream L1; strictly scoped to eligible active non-private notes)
       const cachedVectors = this.embeddingProvider.isAvailable()
-        ? loadCachedEmbeddingsMap(this.database, this.embeddingProvider.id)
+        ? loadCachedEmbeddingsMap(this.database, this.embeddingProvider.id, activePublicMap)
         : new Map<string, Float32Array>();
 
       // O(K * log N) Orphan notes + FTS5-backed & semantic vector link suggestions
@@ -2706,11 +2856,19 @@ export class ObsidiaryService {
         const ftsCandidates = this.queryDreamFtsCandidates(n, activePublicMap, {
           sameDomainOnly: false,
           limit: 12,
+          excludeLocalOnly,
         });
         const suggMap = new Map<string, { id: string; title: string; sim: number }>();
         // 0ms high-precision implicit entity mention candidates (isolated table; zero impact on edges/forgetting)
         for (const m of getMentionSuggestionsForNote(this.database.db, n.id, 3)) {
           if (m.id === n.id) continue;
+          const mentionNote = noteMap.get(m.id);
+          if (!mentionNote || mentionNote.status !== 'active' || mentionNote.visibility === 'private') {
+            continue;
+          }
+          if (excludeLocalOnly && mentionNote.visibility === 'local-only') {
+            continue;
+          }
           const score = 0.95 + Math.min(0.04, m.matchCount * 0.01);
           suggMap.set(m.id, { id: m.id, title: m.title, sim: score });
         }
@@ -2778,6 +2936,7 @@ export class ObsidiaryService {
         const ftsCandidates = this.queryDreamFtsCandidates(a, activePublicMap, {
           sameDomainOnly: true,
           limit: 15,
+          excludeLocalOnly,
         });
         for (const b of ftsCandidates) {
           if (a.id === b.id) continue;
@@ -2900,7 +3059,7 @@ export class ObsidiaryService {
         workItems.push({
           kind: 'promote_daily',
           summary: `提炼每日流水 ${item.relPath}（${item.lineCount} 行）`,
-          targets: [{ relPath: item.relPath, uri: toMemoryUri(item.relPath) }],
+          targets: [{ relPath: item.relPath, uri: this.toUri(item.relPath) }],
           detail: '读取流水内容，甄别高价值长期偏好/原则/决策并用 memory_save(upsert) 晋升',
         });
       }
@@ -2909,8 +3068,8 @@ export class ObsidiaryService {
           kind: 'resolve_duplicate',
           summary: `核查疑似重复：${dup.noteA.title} ↔ ${dup.noteB.title}（相似度 ${dup.similarity}）`,
           targets: [
-            { id: dup.noteA.id, title: dup.noteA.title, relPath: dup.noteA.relPath, uri: toMemoryUri(dup.noteA.relPath) },
-            { id: dup.noteB.id, title: dup.noteB.title, relPath: dup.noteB.relPath, uri: toMemoryUri(dup.noteB.relPath) },
+            { id: dup.noteA.id, title: dup.noteA.title, relPath: dup.noteA.relPath, uri: this.toUri(dup.noteA.relPath) },
+            { id: dup.noteB.id, title: dup.noteB.title, relPath: dup.noteB.relPath, uri: this.toUri(dup.noteB.relPath) },
           ],
           detail: '若语义重复，合并后对旧篇执行 memory_update({ target, superseded_by })',
         });
@@ -2919,7 +3078,7 @@ export class ObsidiaryService {
         workItems.push({
           kind: 'normalize_relative_date',
           summary: `相对日期转绝对日期：${rd.title} L${rd.line}（「${rd.matchedPhrase}」）`,
-          targets: [{ id: rd.id, title: rd.title, relPath: rd.relPath, uri: toMemoryUri(rd.relPath) }],
+          targets: [{ id: rd.id, title: rd.title, relPath: rd.relPath, uri: this.toUri(rd.relPath) }],
           detail: `结合该笔记 created 时间改写「${rd.excerpt}」`,
         });
       }
@@ -2928,7 +3087,7 @@ export class ObsidiaryService {
         workItems.push({
           kind: 'verify_stale',
           summary: `核验陈旧项目记忆：${st.title}（${st.staleDays} 天未核验）`,
-          targets: [{ id: st.id, title: st.title, relPath: st.relPath, uri: toMemoryUri(st.relPath) }],
+          targets: [{ id: st.id, title: st.title, relPath: st.relPath, uri: this.toUri(st.relPath) }],
           detail: `检查关联锚点 ${st.anchors.join(', ')} 是否仍准确，确认后标记 verified=true 或 supersede`,
         });
       }
@@ -2937,7 +3096,7 @@ export class ObsidiaryService {
         workItems.push({
           kind: 'link_orphan',
           summary: `为孤岛笔记织网：${orp.title} → ${orp.suggestedLinks.map((s) => s.title).join(' / ')}`,
-          targets: [{ id: orp.id, title: orp.title, relPath: orp.relPath, uri: toMemoryUri(orp.relPath) }],
+          targets: [{ id: orp.id, title: orp.title, relPath: orp.relPath, uri: this.toUri(orp.relPath) }],
           detail: '判断语义关联并用 memory_link 建立带类型关系边',
         });
       }
@@ -2954,7 +3113,13 @@ export class ObsidiaryService {
           );
           const activeRelPaths = new Set(
             notes
-              .filter((n) => !forgottenIds.has(n.id) && n.status === 'active' && n.visibility !== 'private')
+              .filter(
+                (n) =>
+                  !forgottenIds.has(n.id) &&
+                  n.status === 'active' &&
+                  n.visibility !== 'private' &&
+                  (!excludeLocalOnly || n.visibility !== 'local-only'),
+              )
               .map((n) => n.rel_path.toLowerCase()),
           );
           for (const pw of pending.workItems) {
@@ -3116,7 +3281,7 @@ export class ObsidiaryService {
       .filter((r) => includePrivate || r.visibility !== 'private')
       .map((r) => ({
         id: r.id,
-        uri: toMemoryUri(r.rel_path),
+        uri: this.toUri(r.rel_path),
         relPath: r.rel_path,
         title: r.title,
         domain: r.domain,
@@ -3211,7 +3376,7 @@ export class ObsidiaryService {
 
     return {
       id: written.meta.id,
-      uri: toMemoryUri(written.relPath),
+      uri: this.toUri(written.relPath),
       previousRelPath: parsed.relPath,
       relPath: written.relPath,
       title: written.meta.title,

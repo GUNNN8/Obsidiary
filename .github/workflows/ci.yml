@@ -54,5 +54,13 @@ jobs:
       - name: Verify full check suite via npm
         run: npm run check
 
-      - name: Dry-run package tarball
-        run: npm pack --dry-run
+      - name: Smoke-test packed tarball installation (no devDependencies)
+        run: |
+          TARBALL=$(npm pack --silent | tail -n 1)
+          SMOKE_DIR=$(mktemp -d)
+          trap 'rm -rf "$SMOKE_DIR" "$TARBALL"' EXIT
+          npm --prefix "$SMOKE_DIR" install --omit=dev --no-audit --no-fund "$PWD/$TARBALL"
+          "$SMOKE_DIR/node_modules/.bin/obsidiary" help > /dev/null
+          test -f "$SMOKE_DIR/node_modules/@gunnn8/obsidiary/dist/ui/dashboard.html"
+          test -f "$SMOKE_DIR/node_modules/@gunnn8/obsidiary/dist/dsh-plugin.js"
+          test -f "$SMOKE_DIR/node_modules/@gunnn8/obsidiary/packages/dsh-obsidiary/index.js"

@@ -13,8 +13,12 @@ Obsidiary's **Workspace Vaults** introduce a clean dual-scope model (`global` + 
 - **Stored Outside Your Project Repo**:
   - Default path: `~/.obsidiary/vaults/<slug>/` (customizable via `--path` / `vault_path`);
   - **Zero Git pollution**: Your project repository never gets plaintext memory notes committed by mistake or scraped by repo-wide grep scripts.
+- **Bidirectional Non-Nesting Rules (`vaultPath` & `workspacePath`)**:
+  - A `vaultPath` must not equal, contain, or be nested inside the Global Vault or any existing Workspace Vault's `vaultPath` (and vice versa), preventing recursive scanning from cross-indexing another vault's notes.
+  - A `workspacePath` must not equal, contain, or be nested inside the Global Vault or any existing Workspace Vault's `workspacePath` (and vice versa), preventing ambiguous `cwd` routing or cross-project boundary bleed. Canonical path resolution (`fs.realpathSync`) is applied so symlinks and Windows junctions cannot bypass nesting checks.
 - **Full Native Obsidian Vault + Auto-Registration**:
   - Each Workspace Vault ships with its own `.obsidian/graph.json`, `.obsidian/app.json`, `.gitignore`, scoped `MEMORY.md` (`# MEMORY — Obsidiary 工作区专属热记忆索引（@<slug>）`), independent `.obsidiary/index.sqlite`, and independent `~/.obsidiary/history/<vaultHash>.sqlite` — without seeding global `10-Profile/` notes;
+  - Global `OBSIDIARY_INDEX_PATH` and `OBSIDIARY_HISTORY_PATH` environment overrides are ignored when resolving isolated Workspace Vault configs so separate workspaces never collapse onto a single SQLite database;
   - Creating a Workspace Vault automatically registers it in Obsidian's `obsidian.json` vault switcher (Windows `%APPDATA%/obsidian/obsidian.json`, macOS `~/Library/Application Support/obsidian/obsidian.json`, Linux `~/.config/obsidian/obsidian.json`); unbinding removes the entry while leaving Markdown files intact on disk.
   - Bindings are stored only in `~/.obsidiary/config.json` (`workspaceVaults[]`), never inside your global Vault:
     ```json
@@ -42,7 +46,7 @@ By default, Workspace Vaults inherit your global Auto-Dream and V2 Embedding set
 1. **Auto-Dream Policy (`dreamMode`, default `inherit`)**:
    - `inherit`: Reuses global Auto-Dream settings (Tier 1 / Tier 2 / Tier 3).
    - `host-tier2`: Blocks external cloud Tier 1 APIs and delegates silent L2 consolidation strictly to the host's own lightweight subagent while working inside this workspace (all instructions scoped to `vault: "<slug>"`).
-   - `local-only`: Runs deterministic L1 maintenance locally (reuses local `localhost`/`127.0.0.1` Ollama LLM if configured globally) and disables cloud APIs & Tier 2 delegation.
+   - `local-only`: Runs deterministic L1 maintenance locally (reusing globally configured local `localhost`/`127.0.0.1` Ollama endpoints only) and blocks all non-local Dream LLM endpoints — including `dream.llm.fastBaseUrl` — as well as Tier 2 delegation. Policy clamping applies consistently across MCP, hooks, and CLI commands targeting a workspace vault (including `obsidiary ui --vault @<slug>` and `obsidiary doctor --vault @<slug>`).
 2. **V2 Embedding Policy (`embeddingMode`, default `inherit`)**:
    - `inherit`: Reuses global V2 semantic embeddings (Ollama or OpenAI-compatible).
    - `local-only`: Uses local lexical + Trigram + PPR (and reuses local `localhost`/`127.0.0.1` Ollama if configured); blocks cloud embeddings **and** downgrades concurrent global Pre-Recall inside this workspace so your prompts never leave your machine.
@@ -51,6 +55,8 @@ By default, Workspace Vaults inherit your global Auto-Dream and V2 Embedding set
    - `inherit` → `dream=inherit, embedding=inherit`
    - `host-tier2` → `dream=host-tier2, embedding=local-only`
    - `local-only` → `dream=local-only, embedding=local-only`
+4. **Note-Level Cloud-Egress Protection (`visibility: local-only`)**:
+   - Independently of vault-level policies, any individual note marked `visibility: local-only` (in either the Global Vault or a Workspace Vault) is strictly excluded from non-local Dream LLM prompts and non-local V2 Embedding uploads; only local processing (lexical/Trigram/PPR and local loopback Ollama endpoints) is permitted.
 
 ### 2.3 Explicit Dual-Vault Routing & Bidirectional Anti-Contamination Guards
 
@@ -71,7 +77,9 @@ By default, Workspace Vaults inherit your global Auto-Dream and V2 Embedding set
 
 - **Invisible Outside the Workspace**: When working outside a bound workspace, `MEMORY.md`, `SessionStart`, `Pre-Recall`, and default `memory_recall` completely ignore all other Workspace Vaults (no names, paths, or content exposed).
 - **Explicit User Unlock**: Only when you explicitly ask an agent to inspect another project's vault may it pass `vault: "<slug>"` + `cross_workspace: true`.
-- **Strict Lock (`strictLock: true`)**: Hard-locks a Workspace Vault so even `cross_workspace: true` is rejected from outside its workspace directory.
+- **Strict Lock (`strictLock: true`)**:
+  - Enforces a hard workspace boundary: rejects `cross_workspace: true` overrides from outside the bound workspace, omits `workspacePath` from `STRICT_LOCK_FORBIDDEN` errors, never treats note metadata `workspace_paths` as an access unlock, falls back consistently to `process.cwd()` on reads and writes when `cwd` is omitted, and rejects caller-supplied `cwd` spoofing whenever the server process is running inside another bound workspace.
+  - Hidden from cross-workspace `memory_vault_list` responses (which accept optional `cwd?`) so neither the slug nor `workspacePath` of a strictly locked vault is revealed outside its own workspace.
 
 ## 3. Managing Workspace Vaults
 

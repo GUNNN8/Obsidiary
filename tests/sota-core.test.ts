@@ -17,8 +17,18 @@ function createTempDir(prefix: string): { dir: string; vaultPath: string } {
   return { dir, vaultPath: path.join(dir, 'vault') };
 }
 
+function isolateConfigEnv(dir: string): () => void {
+  const prev = process.env.OBSIDIARY_CONFIG_PATH;
+  process.env.OBSIDIARY_CONFIG_PATH = path.join(dir, 'config.json');
+  return () => {
+    if (prev === undefined) delete process.env.OBSIDIARY_CONFIG_PATH;
+    else process.env.OBSIDIARY_CONFIG_PATH = prev;
+  };
+}
+
 test('Stage 0: PreInvocation blocks single-word noise and extracts focused window for long notes', async () => {
   const { dir, vaultPath } = createTempDir('obsidiary-s0-pre-');
+  const restoreConfigEnv = isolateConfigEnv(dir);
   try {
     const config = resolveConfig({
       vaultPath,
@@ -74,69 +84,72 @@ test('Stage 0: PreInvocation blocks single-word noise and extracts focused windo
     );
     assert.equal(negOut.injectSteps, undefined, 'Expected zero PreInvocation injection on unrelated question');
   } finally {
+    restoreConfigEnv();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
 test('Stage 0: handlePromoteDaily patches evergreen notes without clobbering and prevents 14-day promotion loops', async () => {
   const { dir, vaultPath } = createTempDir('obsidiary-s0-daily-');
-  const config = resolveConfig({
-    vaultPath,
-    gitAutoSnapshot: false,
-    syncDshAgentsMd: false,
-    history: { backend: 'sqlite' },
-    embedding: { provider: 'none' },
-  });
-
-  const service = new ObsidiaryService(config, undefined, { asyncGit: false, asyncEmbeddings: false });
-  fs.mkdirSync(vaultPath, { recursive: true });
-
-  const evergreen = service.saveMemory({
-    title: '代码评审习惯',
-    type: 'preference',
-    domain: 'work',
-    content: '- [preference] 人工手写的原有核心条目，绝不可被每日流水晋升覆盖丢失。',
-  });
-  service.appendDailyLog({
-    content: '今天确定了一项新代码评审习惯：所有 PR 必须附带单测结果截图。',
-    domain: 'work',
-  });
-  service.close();
-
-  let llmCallCount = 0;
-  const server = http.createServer((req, res) => {
-    const chunks: Buffer[] = [];
-    req.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
-    req.on('end', () => {
-      llmCallCount++;
-      const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
-        messages: { role: string; content: string }[];
-      };
-      const userMsg = parsed.messages.find((m) => m.role === 'user')?.content ?? '';
-      let reply: Record<string, unknown> = { items: [] };
-      if (userMsg.includes('00-Inbox/daily/')) {
-        reply = {
-          items: [
-            {
-              title: '代码评审习惯',
-              type: 'preference',
-              domain: 'work',
-              summary: '代码评审新规',
-              observations: [{ category: 'preference', text: 'PR 必须附带单测结果截图' }],
-              tags: ['pr-review'],
-            },
-          ],
-        };
-      }
-      res.writeHead(200, { 'Content-Type': 'application/json', Connection: 'close' });
-      res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(reply) } }] }));
-    });
-  });
-
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const port = (server.address() as AddressInfo).port;
-
+  const restoreConfigEnv = isolateConfigEnv(dir);
+  let server: http.Server | undefined;
   try {
+    const config = resolveConfig({
+      vaultPath,
+      gitAutoSnapshot: false,
+      syncDshAgentsMd: false,
+      history: { backend: 'sqlite' },
+      embedding: { provider: 'none' },
+    });
+
+    const service = new ObsidiaryService(config, undefined, { asyncGit: false, asyncEmbeddings: false });
+    fs.mkdirSync(vaultPath, { recursive: true });
+
+    const evergreen = service.saveMemory({
+      title: '代码评审习惯',
+      type: 'preference',
+      domain: 'work',
+      content: '- [preference] 人工手写的原有核心条目，绝不可被每日流水晋升覆盖丢失。',
+    });
+    service.appendDailyLog({
+      content: '今天确定了一项新代码评审习惯：所有 PR 必须附带单测结果截图。',
+      domain: 'work',
+    });
+    service.close();
+
+    let llmCallCount = 0;
+    server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+      req.on('end', () => {
+        llmCallCount++;
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          messages: { role: string; content: string }[];
+        };
+        const userMsg = parsed.messages.find((m) => m.role === 'user')?.content ?? '';
+        let reply: Record<string, unknown> = { items: [] };
+        if (userMsg.includes('00-Inbox/daily/')) {
+          reply = {
+            items: [
+              {
+                title: '代码评审习惯',
+                type: 'preference',
+                domain: 'work',
+                summary: '代码评审新规',
+                observations: [{ category: 'preference', text: 'PR 必须附带单测结果截图' }],
+                tags: ['pr-review'],
+              },
+            ],
+          };
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json', Connection: 'close' });
+        res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(reply) } }] }));
+      });
+    });
+
+    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as AddressInfo).port;
+
     const dreamOverrides = {
       gitAutoSnapshot: false,
       syncDshAgentsMd: false,
@@ -185,14 +198,18 @@ test('Stage 0: handlePromoteDaily patches evergreen notes without clobbering and
     }
     assert.equal(llmCallCount, 1);
   } finally {
-    server.closeAllConnections();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (server) {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server!.close(() => resolve()));
+    }
+    restoreConfigEnv();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
 test('Stage 2: isolated entity_mentions stays bi-directionally consistent without polluting edges, orphan forgetting, or brokenLinks', () => {
   const { dir, vaultPath } = createTempDir('obsidiary-s2-mentions-');
+  const restoreConfigEnv = isolateConfigEnv(dir);
   try {
     const config = resolveConfig({
       vaultPath,
@@ -291,18 +308,26 @@ test('Stage 2: isolated entity_mentions stays bi-directionally consistent withou
 
     service.close();
   } finally {
+    restoreConfigEnv();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
 test('Stage 1: offline Eval benchmark passes all hard guardrails (0 privacy leaks, 100% bi-temporal, <=10% PreInvocation FPR)', async () => {
-  const report = await runEvalBenchmark({ liveEmbedding: false, scaleNoise: 30 });
-  assert.equal(report.privacyLeakCount, 0);
-  assert.equal(report.draftIsolationPass, true);
-  assert.equal(report.longNoteWindowHit, true);
-  assert.equal(report.biTemporalAccuracy, 1);
-  assert.ok(report.lexicalRecallAt3 >= 0.9, `Expected lexicalRecallAt3 >= 0.9, got ${report.lexicalRecallAt3}`);
-  assert.ok(report.pprMultiHopRecallAt5 >= 0.9, `Expected pprMultiHopRecallAt5 >= 0.9, got ${report.pprMultiHopRecallAt5}`);
-  assert.ok(report.preRecallPositiveRate >= 0.9, `Expected preRecallPositiveRate >= 0.9, got ${report.preRecallPositiveRate}`);
-  assert.ok(report.preRecallNegativeFpr <= 0.1, `Expected preRecallNegativeFpr <= 0.1, got ${report.preRecallNegativeFpr}`);
+  const { dir } = createTempDir('obsidiary-s1-eval-cfg-');
+  const restoreConfigEnv = isolateConfigEnv(dir);
+  try {
+    const report = await runEvalBenchmark({ liveEmbedding: false, scaleNoise: 30 });
+    assert.equal(report.privacyLeakCount, 0);
+    assert.equal(report.draftIsolationPass, true);
+    assert.equal(report.longNoteWindowHit, true);
+    assert.equal(report.biTemporalAccuracy, 1);
+    assert.ok(report.lexicalRecallAt3 >= 0.9, `Expected lexicalRecallAt3 >= 0.9, got ${report.lexicalRecallAt3}`);
+    assert.ok(report.pprMultiHopRecallAt5 >= 0.9, `Expected pprMultiHopRecallAt5 >= 0.9, got ${report.pprMultiHopRecallAt5}`);
+    assert.ok(report.preRecallPositiveRate >= 0.9, `Expected preRecallPositiveRate >= 0.9, got ${report.preRecallPositiveRate}`);
+    assert.ok(report.preRecallNegativeFpr <= 0.1, `Expected preRecallNegativeFpr <= 0.1, got ${report.preRecallNegativeFpr}`);
+  } finally {
+    restoreConfigEnv();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

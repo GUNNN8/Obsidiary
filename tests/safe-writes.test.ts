@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,6 +12,8 @@ import {
 import { resolveConfig } from '../src/config.js';
 import { ObsidiaryService } from '../src/governance/service.js';
 import { MemoryShrinkGuardError } from '../src/types.js';
+import { atomicWriteFileSync, withVaultWriteLock } from '../src/vault/lock.js';
+import { moveNoteAtomic, writeNoteAtomic } from '../src/vault/store.js';
 
 function withTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -186,6 +189,118 @@ test('Stage 19B: Claude Code migrates cleanly to zero-intrusion ~/.claude/rules/
     disconnectTarget('claude-code', env, false);
     assert.equal(fs.existsSync(rulePath), false, 'Disconnect must remove ~/.claude/rules/obsidiary.md');
     assert.ok(fs.readFileSync(legacyClaudeMdPath, 'utf8').includes('Always use strict TypeScript.'));
+  } finally {
+    if (prevCfgEnv === undefined) delete process.env.OBSIDIARY_CONFIG_PATH;
+    else process.env.OBSIDIARY_CONFIG_PATH = prevCfgEnv;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Batch 2 H16 + #9-25 + H22: stale dead-PID lock reclaim, token-verified unlock, symlink rejection, and case-only moveNoteAtomic', () => {
+  const tmp = withTempDir('obsidiary-b2-lock-store-');
+  const prevCfgEnv = process.env.OBSIDIARY_CONFIG_PATH;
+  try {
+    process.env.OBSIDIARY_CONFIG_PATH = path.join(tmp, 'config.json');
+
+    // 1. Stale dead-PID lock is reclaimed atomically via rename-aside without waiting 15s
+    const lockPath = path.join(tmp, '.obsidiary', '.write.lock');
+    fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+    let deadPid = spawnSync(process.execPath, ['-e', '']).pid ?? 99999999;
+    try {
+      process.kill(deadPid, 0);
+      deadPid = 99999999;
+    } catch {
+      // confirmed dead PID
+    }
+    fs.writeFileSync(
+      lockPath,
+      JSON.stringify({ pid: deadPid, token: 'dead-holder-token', createdAt: Date.now() }),
+      'utf8',
+    );
+    const t0 = Date.now();
+    let ran = false;
+    withVaultWriteLock(lockPath, () => {
+      ran = true;
+      const activeLock = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as {
+        pid: number;
+        token: string;
+        createdAt: number;
+      };
+      assert.equal(activeLock.pid, process.pid);
+      assert.equal(typeof activeLock.token, 'string');
+      assert.notEqual(activeLock.token, 'dead-holder-token');
+    });
+    assert.equal(ran, true);
+    assert.ok(Date.now() - t0 < 5_000, 'Dead-PID lock must be reclaimed immediately, not after 15s');
+    assert.equal(fs.existsSync(lockPath), false, 'Own lock must be cleaned up on exit');
+    const leftover = fs.readdirSync(path.dirname(lockPath)).filter((f) => f.includes('.reclaim-'));
+    assert.equal(leftover.length, 0, 'Renamed reclaim temp file must be unlinked');
+
+    // 2. Token-verified unlock: never deletes another holder's lock if replaced during a slow critical section
+    const foreignPayload = JSON.stringify({
+      pid: process.pid,
+      token: 'foreign-active-token-999',
+      createdAt: Date.now(),
+    });
+    withVaultWriteLock(lockPath, () => {
+      // Simulate another process reclaiming lockPath after a >15s stall and writing its own token
+      fs.writeFileSync(lockPath, foreignPayload, 'utf8');
+    });
+    assert.equal(fs.existsSync(lockPath), true, 'Must NOT delete another holder lock with a different token');
+    assert.equal(fs.readFileSync(lockPath, 'utf8'), foreignPayload);
+    fs.unlinkSync(lockPath);
+
+    // 3. atomicWriteFileSync rejects an existing symlink/junction at targetPath
+    const realTarget = path.join(tmp, 'real-target.txt');
+    fs.writeFileSync(realTarget, 'ORIGINAL-SAFE-CONTENT', 'utf8');
+    const symPath = path.join(tmp, 'symlink-target');
+    let symlinkCreated = false;
+    try {
+      fs.symlinkSync(realTarget, symPath, 'file');
+      symlinkCreated = true;
+    } catch {
+      const realDir = path.join(tmp, 'real-dir');
+      fs.mkdirSync(realDir, { recursive: true });
+      fs.symlinkSync(realDir, symPath, process.platform === 'win32' ? 'junction' : 'dir');
+      symlinkCreated = true;
+    }
+    assert.equal(symlinkCreated, true);
+    assert.throws(
+      () => atomicWriteFileSync(symPath, 'OVERWRITE-ATTEMPT', { tmpDir: path.join(tmp, '.tmp') }),
+      /symlink/i,
+    );
+    assert.equal(fs.readFileSync(realTarget, 'utf8'), 'ORIGINAL-SAFE-CONTENT');
+
+    // 4. H22: moveNoteAtomic updates actual on-disk casing for case-only renames
+    const vaultPath = path.join(tmp, 'vault');
+    const cfg = resolveConfig({ vaultPath, syncDshAgentsMd: false });
+    const now = '2026-12-13T10:00:00+08:00';
+    const meta = {
+      id: 'mem_case_rename_1',
+      title: 'Case Rename Note',
+      type: 'fact' as const,
+      domain: 'tech' as const,
+      visibility: 'shared' as const,
+      status: 'active' as const,
+      confidence: 'high' as const,
+      summary: 'case rename test',
+      tags: ['test'],
+      valid_from: now,
+      source_agent: 'test',
+      created: now,
+      updated: now,
+    };
+    writeNoteAtomic(cfg, '20-Domains/tech/case-note.md', meta, '# Case Rename Note\n\nBody.\n');
+    const moved = moveNoteAtomic(
+      cfg,
+      '20-Domains/tech/case-note.md',
+      '20-Domains/tech/Case-Note.md',
+      meta,
+      '# Case Rename Note\n\nBody updated.\n',
+    );
+    assert.equal(moved.relPath, '20-Domains/tech/Case-Note.md');
+    const dirEntries = fs.readdirSync(path.join(vaultPath, '20-Domains', 'tech'));
+    assert.deepEqual(dirEntries, ['Case-Note.md']);
   } finally {
     if (prevCfgEnv === undefined) delete process.env.OBSIDIARY_CONFIG_PATH;
     else process.env.OBSIDIARY_CONFIG_PATH = prevCfgEnv;

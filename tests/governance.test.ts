@@ -2,11 +2,27 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import { resolveConfig } from '../src/config.js';
 import { buildAntigravityRulesMd } from '../src/adapters/templates.js';
+import { parseCliArgs, runCli } from '../src/cli/index.js';
+import { runDoctorReport } from '../src/governance/doctor.js';
 import { ObsidiaryService } from '../src/governance/service.js';
+import { HttpEmbeddingProvider } from '../src/index/embeddings.js';
 import { buildManagedAgentInstructionsBlock } from '../src/vault/hot-index.js';
+
+let prevConfigPath: string | undefined;
+before(() => {
+  prevConfigPath = process.env.OBSIDIARY_CONFIG_PATH;
+  process.env.OBSIDIARY_CONFIG_PATH = path.join(
+    os.tmpdir(),
+    'obsidiary-governance-isolated-nonexistent.json',
+  );
+});
+after(() => {
+  if (prevConfigPath === undefined) delete process.env.OBSIDIARY_CONFIG_PATH;
+  else process.env.OBSIDIARY_CONFIG_PATH = prevConfigPath;
+});
 
 function createTempService(): { dir: string; service: ObsidiaryService } {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'obsidiary-gov-test-'));
@@ -462,6 +478,379 @@ test('Stage 22: project routing, graph filter default, linkMemories sourceAgent 
     assert.ok(!statsIds.includes('mem_deleted_orphan_xyz'), 'Orphan access_stats row must be pruned on force reindex');
   } finally {
     service.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Batch 1 Security (C2 & H1): includePrivate guards on save/update/link, SQL LIKE wildcard escaping, and immediate embedding purge', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'obsidiary-gov-sec-'));
+  const vaultPath = path.join(dir, 'vault');
+  const remoteEmbCfg = resolveConfig({
+    vaultPath,
+    gitAutoSnapshot: false,
+    syncDshAgentsMd: false,
+    embedding: {
+      enabled: true,
+      provider: 'openai',
+      baseUrl: 'https://remote-embed.invalid/v1',
+      model: 'text-embedding-3-small',
+      apiKey: 'sk-remote-test',
+    },
+  });
+  const remoteProvider = new HttpEmbeddingProvider(remoteEmbCfg.embedding);
+  const service = new ObsidiaryService(remoteEmbCfg, remoteProvider, {
+    asyncGit: false,
+    asyncEmbeddings: false,
+  });
+
+  try {
+    service.initVault({ initGit: false });
+
+    const shared = service.saveMemory({
+      title: '公开工程约定',
+      content: '普通公开约定内容',
+      type: 'fact',
+      domain: 'tech',
+      mode: 'create',
+    });
+    const priv = service.saveMemory({
+      title: '私密财务密码',
+      content: 'PRIVATE-FINANCE-1122',
+      type: 'fact',
+      domain: 'life',
+      visibility: 'private',
+      mode: 'create',
+    });
+
+    // Default includePrivate=false refuses saveMemory upsert, updateMemory, and linkMemories on private notes
+    assert.throws(
+      () =>
+        service.saveMemory({
+          title: '私密财务密码',
+          content: 'Declassify attempt',
+          type: 'fact',
+          domain: 'life',
+          visibility: 'shared',
+          mode: 'upsert',
+        }),
+      /Refusing to modify private memory/,
+    );
+    assert.throws(
+      () => service.updateMemory({ target: priv.id, visibility: 'shared' }),
+      /Refusing to update private memory/,
+    );
+    assert.throws(
+      () => service.updateMemory({ target: shared.id, supersededBy: priv.id }),
+      /Refusing to reference private memory/,
+    );
+    assert.throws(
+      () => service.linkMemories({ from: shared.id, to: priv.id, relationType: 'related' }),
+      /Refusing to link to private memory/,
+    );
+    assert.throws(
+      () => service.linkMemories({ from: priv.id, to: shared.id, relationType: 'related' }),
+      /Refusing to link private memory/,
+    );
+
+    // Explicit includePrivate: true allows local human CLI mutation
+    const updatedPriv = service.updateMemory(
+      { target: priv.id, appendContent: 'local cli note' },
+      { includePrivate: true },
+    );
+    assert.equal(updatedPriv.id, priv.id);
+
+    // SQL wildcard `%` and `_` in target cannot match notes via LIKE fallback
+    const wildRead = service.readNotes(['%', '____'], { includePrivate: true });
+    assert.equal(wildRead.found.length, 0);
+    assert.deepEqual(wildRead.missing, ['%', '____']);
+
+    // Stale cached embeddings are purged immediately (even with asyncEmbeddings=false) when visibility becomes private or local-only on remote provider
+    const embVec = new Uint8Array(new Float32Array([0.5, 0.5, 0.5, 0.5]).buffer);
+    const seedEmbedding = (noteId: string) => {
+      service.database.db
+        .prepare(
+          'INSERT OR REPLACE INTO note_embeddings (note_id, model, dims, vector, content_hash) VALUES (?, ?, ?, ?, ?)',
+        )
+        .run(noteId, remoteProvider.id, 4, embVec, 'hash-seed');
+    };
+    const countEmbedding = (noteId: string) =>
+      (
+        service.database.db
+          .prepare('SELECT COUNT(*) AS cnt FROM note_embeddings WHERE note_id = ?')
+          .get(noteId) as { cnt: number }
+      ).cnt;
+
+    seedEmbedding(shared.id);
+    assert.equal(countEmbedding(shared.id), 1);
+    service.updateMemory({ target: shared.id, visibility: 'local-only' });
+    assert.equal(
+      countEmbedding(shared.id),
+      0,
+      'Changing visibility to local-only under remote embedding provider must purge stale cached embedding immediately',
+    );
+
+    const shared2 = service.saveMemory({
+      title: '待转私密笔记',
+      content: '稍后标记私密',
+      type: 'fact',
+      domain: 'life',
+      mode: 'create',
+    });
+    seedEmbedding(shared2.id);
+    assert.equal(countEmbedding(shared2.id), 1);
+    service.updateMemory({ target: shared2.id, visibility: 'private' });
+    assert.equal(
+      countEmbedding(shared2.id),
+      0,
+      'Changing visibility to private must purge stale cached embedding even when asyncEmbeddings=false',
+    );
+  } finally {
+    service.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Batch 2 CLI (H12 & H13): parseCliArgs boolean flags never eat positionals, leading global flags work, and CLI save preserves private/pinned + validates enums', async () => {
+  // 1. H12: parseCliArgs boolean flags & leading global flags
+  const delParsed = parseCliArgs(['delete', '--archive', 'A', 'B']);
+  assert.equal(delParsed.command, 'delete');
+  assert.equal(delParsed.flags.archive, true);
+  assert.deepEqual(delParsed.positionals, ['A', 'B']);
+
+  const vaultCreateParsed = parseCliArgs(['vault', 'create', '--strict-lock', 'D:/Projects/my-app']);
+  assert.equal(vaultCreateParsed.command, 'vault');
+  assert.equal(vaultCreateParsed.flags['strict-lock'], true);
+  assert.deepEqual(vaultCreateParsed.positionals, ['create', 'D:/Projects/my-app']);
+
+  const initParsed = parseCliArgs(['init', '--with-git', './v']);
+  assert.equal(initParsed.command, 'init');
+  assert.equal(initParsed.flags['with-git'], true);
+  assert.deepEqual(initParsed.positionals, ['./v']);
+
+  const leadingJsonParsed = parseCliArgs(['--json', 'recall', 'query']);
+  assert.equal(leadingJsonParsed.command, 'recall');
+  assert.equal(leadingJsonParsed.flags.json, true);
+  assert.deepEqual(leadingJsonParsed.positionals, ['query']);
+
+  const leadingVaultAndJson = parseCliArgs(['--vault', '@my-ws', '--json', 'recall', 'hello', 'world']);
+  assert.equal(leadingVaultAndJson.command, 'recall');
+  assert.equal(leadingVaultAndJson.flags.vault, '@my-ws');
+  assert.equal(leadingVaultAndJson.flags.json, true);
+  assert.deepEqual(leadingVaultAndJson.positionals, ['hello', 'world']);
+
+  const inlineFalseParsed = parseCliArgs(['save', '--pinned=false', '--title', 'T', '--content', 'C']);
+  assert.equal(inlineFalseParsed.flags.pinned, false);
+
+  // 2. H13: CLI save preserves existing visibility='private' and pinned=true when flags omitted, and rejects invalid enums
+  const { dir, service } = createTempService();
+  const vaultPath = path.join(dir, 'vault');
+  const origLog = console.log;
+  console.log = () => undefined;
+  try {
+    const privPinned = service.saveMemory({
+      title: 'CLI Preserve Private Pinned',
+      content: 'Original private pinned secret content.',
+      type: 'fact',
+      domain: 'life',
+      visibility: 'private',
+      pinned: true,
+      mode: 'create',
+    });
+    service.close();
+
+    // Update via CLI omitting --visibility and --pinned MUST preserve private + pinned!
+    await runCli([
+      '--json',
+      'save',
+      '--vault',
+      vaultPath,
+      '--include-private',
+      '--title',
+      'CLI Preserve Private Pinned',
+      '--content',
+      'Updated private pinned content via CLI without visibility or pinned flags.',
+      '--type',
+      'fact',
+      '--domain',
+      'life',
+    ]);
+
+    const checkSvc = new ObsidiaryService(
+      resolveConfig({ vaultPath, gitAutoSnapshot: false, syncDshAgentsMd: false }),
+      undefined,
+      { asyncGit: false, asyncEmbeddings: false },
+    );
+    try {
+      const readBack = checkSvc.readNotes([privPinned.id], { includePrivate: true }).found[0]!;
+      assert.equal(
+        readBack.meta.visibility,
+        'private',
+        'CLI save omitting --visibility must never silently declassify an existing private note to shared',
+      );
+      assert.equal(
+        readBack.meta.pinned,
+        true,
+        'CLI save omitting --pinned must never silently un-pin an existing pinned note',
+      );
+      assert.match(readBack.body, /Updated private pinned content via CLI/);
+    } finally {
+      checkSvc.close();
+    }
+
+    // Typo enum values MUST throw clear validation errors instead of slipping through
+    await assert.rejects(
+      () =>
+        runCli([
+          'save',
+          '--vault',
+          vaultPath,
+          '--title',
+          'Bad Visibility',
+          '--content',
+          'Secret',
+          '--visibility',
+          'privte',
+        ]),
+      /Invalid --visibility/i,
+    );
+    await assert.rejects(
+      () =>
+        runCli([
+          'save',
+          '--vault',
+          vaultPath,
+          '--title',
+          'Bad Type',
+          '--content',
+          'Body',
+          '--type',
+          'fct',
+        ]),
+      /Invalid --type/i,
+    );
+    await assert.rejects(
+      () =>
+        runCli([
+          'save',
+          '--vault',
+          vaultPath,
+          '--title',
+          'Bad Domain',
+          '--content',
+          'Body',
+          '--domain',
+          'tche',
+        ]),
+      /Invalid --domain/i,
+    );
+    await assert.rejects(
+      () =>
+        runCli([
+          'save',
+          '--vault',
+          vaultPath,
+          '--title',
+          'Bad Mode',
+          '--content',
+          'Body',
+          '--mode',
+          'upsrt',
+        ]),
+      /Invalid --mode/i,
+    );
+    await assert.rejects(
+      () =>
+        runCli([
+          'save',
+          '--vault',
+          vaultPath,
+          '--title',
+          'Bad Status',
+          '--content',
+          'Body',
+          '--status',
+          'actve',
+        ]),
+      /Invalid --status/i,
+    );
+  } finally {
+    console.log = origLog;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Batch 3 (#16, #19, #20): doctor exit code & missing-credential check, CLI numeric/unknown-command guards, and scoped workspace URIs', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'obsidiary-b3-gov-'));
+  const uninitVault = path.join(dir, 'uninit-vault');
+  const wsVault = path.join(dir, 'ws-vault');
+  const origLog = console.log;
+  const origExitCode = process.exitCode;
+  console.log = () => undefined;
+
+  try {
+    // 1. Unknown command must fail BEFORE initializing .obsidiary/index.sqlite on disk (#20)
+    await assert.rejects(
+      () => runCli(['nonexistent-subcommand', '--vault', uninitVault]),
+      /Unknown command/i,
+    );
+    assert.equal(fs.existsSync(path.join(uninitVault, '.obsidiary', 'index.sqlite')), false);
+
+    // 2. Doctor flags enabled embedding without credentials as ok:false and sets process.exitCode = 1 (#19)
+    const badEmbCfg = {
+      ...resolveConfig({
+        vaultPath: wsVault,
+        gitAutoSnapshot: false,
+        syncDshAgentsMd: false,
+        embedding: {
+          enabled: true,
+          provider: 'openai',
+          baseUrl: 'https://embed-missing-key.invalid/v1',
+          model: 'text-embedding-3-small',
+        },
+      }),
+      workspaceVaultSlug: 'ws-b3',
+    };
+    const wsSvc = new ObsidiaryService(badEmbCfg, undefined, { asyncGit: false, asyncEmbeddings: false });
+    try {
+      wsSvc.initVault({ initGit: false });
+      const saved = wsSvc.saveMemory({
+        title: 'Scoped URI Check Note',
+        content: '- [fact] Workspace URI scoping check',
+        type: 'fact',
+        domain: 'project',
+        project: 'ws-b3',
+        mode: 'create',
+      });
+      // #16: service methods emit memory://@ws-b3/... URIs when workspaceVaultSlug is set
+      assert.ok(saved.uri.startsWith('memory://@ws-b3/'), `Expected scoped URI, got ${saved.uri}`);
+      const readBack = wsSvc.readNotes([saved.id]);
+      assert.ok(readBack.found[0]?.uri.startsWith('memory://@ws-b3/'));
+
+      const report = await runDoctorReport({ config: badEmbCfg, service: wsSvc });
+      const embCheck = report.checks.find((c) => c.id === 'embeddings');
+      assert.equal(embCheck?.ok, false, 'Enabled remote embedding missing API key must fail doctor check');
+    } finally {
+      wsSvc.close();
+    }
+
+    // CLI doctor on uninitialized vault sets process.exitCode = 1
+    process.exitCode = 0;
+    await runCli(['doctor', '--vault', uninitVault, '--json']);
+    assert.equal(process.exitCode, 1, 'obsidiary doctor must set process.exitCode = 1 when checks fail');
+    process.exitCode = 0;
+
+    // 3. Invalid numeric CLI flags throw clear errors instead of passing NaN (#20)
+    await assert.rejects(
+      () => runCli(['recall', 'test', '--vault', wsVault, '--limit', 'abc']),
+      /Invalid numeric value for --limit/i,
+    );
+    await assert.rejects(
+      () => runCli(['dream', '--vault', wsVault, '--min-hours', 'not-a-num']),
+      /Invalid numeric value for --min-hours/i,
+    );
+  } finally {
+    console.log = origLog;
+    process.exitCode = origExitCode;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

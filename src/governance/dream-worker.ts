@@ -12,8 +12,10 @@ import type { DreamConfig, DreamLlmEndpointConfig, DreamL2ActionLog, DreamWorker
 import { tryGitSnapshot } from '../vault/store.js';
 import {
   acquireDreamLock,
+  acquireDreamSpawnLock,
   checkWriteQuiescence,
   clearDreamPending,
+  clearDreamSpawnLock,
   getDreamWorkerLogPath,
   setMetaValue,
   writeDreamPending,
@@ -66,17 +68,21 @@ export function resolveDreamWorkerScriptPath(): string {
 
 export type DreamWorkerTrigger = 'stop' | 'session_start' | 'mcp_idle' | 'dsh_turn_stop';
 
-export function spawnDetachedDreamWorker(params: {
+export function spawnDetachedDreamWorkerDetailed(params: {
   vaultPath: string;
   trigger: DreamWorkerTrigger;
   workerScriptPath?: string;
-}): boolean {
+}): { spawned: boolean; reason: string } {
   if (process.env.OBSIDIARY_DISABLE_BACKGROUND_DREAM === '1') {
-    return false;
+    return { spawned: false, reason: 'disabled_by_env' };
   }
   const scriptPath = params.workerScriptPath ?? resolveDreamWorkerScriptPath();
   if (!fs.existsSync(scriptPath)) {
-    return false;
+    return { spawned: false, reason: 'worker_script_missing' };
+  }
+  const spawnLock = acquireDreamSpawnLock(params.vaultPath);
+  if (!spawnLock) {
+    return { spawned: false, reason: 'lock_busy' };
   }
   try {
     const child = spawn(
@@ -92,11 +98,26 @@ export function spawnDetachedDreamWorker(params: {
         },
       },
     );
+    child.on('error', () => {
+      spawnLock.release();
+    });
+    if (typeof child.pid === 'number' && child.pid > 0) {
+      spawnLock.updateChildPid(child.pid);
+    }
     child.unref();
-    return true;
+    return { spawned: true, reason: 'spawned' };
   } catch {
-    return false;
+    spawnLock.release();
+    return { spawned: false, reason: 'spawn_error' };
   }
+}
+
+export function spawnDetachedDreamWorker(params: {
+  vaultPath: string;
+  trigger: DreamWorkerTrigger;
+  workerScriptPath?: string;
+}): boolean {
+  return spawnDetachedDreamWorkerDetailed(params).spawned;
 }
 
 export async function runDreamWorker(options?: {
@@ -124,6 +145,7 @@ export async function runDreamWorker(options?: {
   const ranAt = formatLocalIsoTimestamp(new Date(options?.nowMs ?? Date.now()));
 
   if (!fs.existsSync(config.vaultPath)) {
+    clearDreamSpawnLock(config.vaultPath, { onlyIfPid: process.pid });
     return {
       ranAt,
       trigger,
@@ -137,6 +159,7 @@ export async function runDreamWorker(options?: {
   }
 
   if (!options?.force && !config.dream.enabled) {
+    clearDreamSpawnLock(config.vaultPath, { onlyIfPid: process.pid });
     return {
       ranAt,
       trigger,
@@ -149,41 +172,65 @@ export async function runDreamWorker(options?: {
     };
   }
 
-  // Wait out write quiescence cooldown asynchronously in background so cloud sync & burst writes finish cleanly
-  let waitedQuiescenceMs = 0;
-  const quiescenceSeconds = options?.skipQuiescence ? 0 : config.dream.quiescenceSeconds;
-  if (quiescenceSeconds > 0 && options?.nowMs === undefined) {
-    const q1 = checkWriteQuiescence(config.vaultPath, quiescenceSeconds);
-    if (!q1.quiet && q1.remainingMs > 0) {
-      const waitMs = Math.min(q1.remainingMs + 250, quiescenceSeconds * 1000 + 500);
-      await sleepAsync(waitMs);
-      waitedQuiescenceMs = waitMs;
-      const q2 = checkWriteQuiescence(config.vaultPath, quiescenceSeconds);
-      if (!q2.quiet) {
-        const res: DreamWorkerResult = {
-          ranAt,
-          trigger,
-          tier: resolvedTier.tier,
-          skipped: true,
-          skipReason: `write_quiescence: vault still active (${q2.secondsSinceLastWrite ?? 0}s ago)`,
-          waitedQuiescenceMs,
-          l2Actions: [],
-          durationMs: Date.now() - startedAt,
-        };
-        appendDreamWorkerLog(config.vaultPath, res);
-        return res;
-      }
-    }
-  }
-
   const service = new ObsidiaryService(config, undefined, { asyncGit: false });
   const l2Actions: DreamL2ActionLog[] = [];
   let pendingWritten = false;
+  let shouldRollbackWatermark = false;
+  let waitedQuiescenceMs = 0;
+
+  // Acquire a SINGLE .dream.lock BEFORE quiescence sleep and hold it across both L1 and L2
+  // so concurrent hooks cannot spawn a storm of workers during the 45s quiescence window.
+  const workerLock = acquireDreamLock(config.vaultPath, service.database, { nowMs: options?.nowMs });
+  if (!workerLock) {
+    service.close();
+    const res: DreamWorkerResult = {
+      ranAt,
+      trigger,
+      tier: resolvedTier.tier,
+      skipped: true,
+      skipReason: 'lock_busy: another Dream worker is already running',
+      waitedQuiescenceMs: 0,
+      l2Actions: [],
+      durationMs: Date.now() - startedAt,
+    };
+    appendDreamWorkerLog(config.vaultPath, res);
+    return res;
+  }
+
+  // .dream.lock is now exclusively held; hand off from .dream-spawn.lock cleanly
+  clearDreamSpawnLock(config.vaultPath);
 
   try {
+    // Wait out write quiescence cooldown asynchronously in background so cloud sync & burst writes finish cleanly
+    const quiescenceSeconds = options?.skipQuiescence ? 0 : config.dream.quiescenceSeconds;
+    if (quiescenceSeconds > 0 && options?.nowMs === undefined) {
+      const q1 = checkWriteQuiescence(config.vaultPath, quiescenceSeconds);
+      if (!q1.quiet && q1.remainingMs > 0) {
+        const waitMs = Math.min(q1.remainingMs + 250, quiescenceSeconds * 1000 + 500);
+        await sleepAsync(waitMs);
+        waitedQuiescenceMs = waitMs;
+        const q2 = checkWriteQuiescence(config.vaultPath, quiescenceSeconds);
+        if (!q2.quiet) {
+          const res: DreamWorkerResult = {
+            ranAt,
+            trigger,
+            tier: resolvedTier.tier,
+            skipped: true,
+            skipReason: `write_quiescence: vault still active (${q2.secondsSinceLastWrite ?? 0}s ago)`,
+            waitedQuiescenceMs,
+            l2Actions: [],
+            durationMs: Date.now() - startedAt,
+          };
+          appendDreamWorkerLog(config.vaultPath, res);
+          return res;
+        }
+      }
+    }
+
     // Phase L1: deterministic mechanical cleanup, natural forgetting archival, FTS5 O(Delta) scan & bounded deltaBrief
     const l1Report = service.dream({
       respectGate: !options?.force,
+      externalLockHeld: true,
       applySafe: true,
       autoForget: true,
       scope: 'incremental',
@@ -215,25 +262,27 @@ export async function runDreamWorker(options?: {
     const brief = l1Report.deltaBrief;
     if (brief?.needsSemanticLlm) {
       if (resolvedTier.tier === 'tier1_openai_api') {
-        const l2Lock = acquireDreamLock(config.vaultPath, service.database);
-        if (l2Lock) {
-          try {
-            const actions = await runDreamL2WithOpenAiApi(service, brief, resolvedTier, l1Report);
-            l2Actions.push(...actions);
-            // Advance watermark AFTER L2 writes so Dream's own edits never self-trigger the next cycle
-            const postL2Iso = formatLocalIsoTimestamp(new Date((options?.nowMs ?? Date.now()) + 1000));
-            setMetaValue(service.database, 'last_dream_at', postL2Iso);
-            service.refreshHotIndex({ forceWrite: true });
-            if (actions.some((a) => a.outcome === 'applied')) {
-              tryGitSnapshot(
-                config,
-                `dream(l2): consolidated ${actions.filter((a) => a.outcome === 'applied').length} item(s)`,
-              );
-            }
-            clearDreamPending(config.vaultPath);
-          } finally {
-            l2Lock.release();
+        const actions = await runDreamL2WithOpenAiApi(service, brief, resolvedTier, l1Report);
+        l2Actions.push(...actions);
+        const appliedCount = actions.filter((a) => a.outcome === 'applied').length;
+        const errorCount = actions.filter((a) => a.outcome === 'error').length;
+        const allAttemptedFailed = appliedCount === 0 && errorCount > 0 && !pendingWritten;
+
+        if (allAttemptedFailed) {
+          // Transient API outage (e.g. 429/503): preserve dream-pending.json and roll back last_dream_at
+          shouldRollbackWatermark = true;
+        } else {
+          // Advance watermark AFTER L2 writes so Dream's own edits never self-trigger the next cycle
+          const postL2Iso = formatLocalIsoTimestamp(new Date((options?.nowMs ?? Date.now()) + 1000));
+          setMetaValue(service.database, 'last_dream_at', postL2Iso);
+          service.refreshHotIndex({ forceWrite: true });
+          if (appliedCount > 0) {
+            tryGitSnapshot(
+              config,
+              `dream(l2): consolidated ${appliedCount} item(s)`,
+            );
           }
+          clearDreamPending(config.vaultPath);
         }
       } else if (resolvedTier.tier === 'tier2_host_subagent') {
         const baseNow = options?.nowMs ?? Date.now();
@@ -278,7 +327,14 @@ export async function runDreamWorker(options?: {
     };
     appendDreamWorkerLog(config.vaultPath, result);
     return result;
+  } catch (err) {
+    shouldRollbackWatermark = true;
+    throw err;
   } finally {
+    workerLock.release(
+      shouldRollbackWatermark ? { rollbackWatermark: true, database: service.database } : undefined,
+    );
+    clearDreamSpawnLock(config.vaultPath, { onlyIfPid: process.pid });
     service.close();
   }
 }

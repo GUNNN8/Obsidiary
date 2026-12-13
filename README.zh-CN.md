@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/icon-dark.svg" alt="Obsidiary" width="96" height="96" />
+
 # Obsidiary
 
 **基于 Obsidian 的本地优先、零厂商锁定、跨 AI Agent 长期记忆基础设施。**
@@ -33,8 +35,8 @@
 - **Claude-Native 主动静默记忆 + Auto-Dream 2.1**：
   - 全 5 端对齐 Claude Auto-Memory 极简理念——Agent 识别到长期有价值的偏好、原则、环境信息与架构决策时，无需反复口头强调“记住”，直接 1 步顺手静默直写，由 **Safe-by-Default 无损合并**、**CAS 乐观锁** 与 **常青防萎缩断路器** 保底；
   - **Auto-Dream 2.1** 后台自动整理：4 道由便宜到贵的门控 + 写静默冷却 + 三层模型路由（Tier 1 独立 OpenAI 兼容 API / 本地 Ollama → Tier 2 宿主轻量级子代理 → Tier 3 手动），严格四分类（`MERGE` / `SUPERSEDE` / `COEXIST` / `KEEP_SEPARATE`）。
-- **工作区专属记忆库（Workspace Vaults）**：为任意私密或独立项目 1 对 1 绑定存放于工作区外部的物理隔离 Obsidian 仓库（`~/.obsidiary/vaults/<slug>/`），对项目 Git 零污染、非本工作区默认完全隐身、服务端双向防串台硬护栏，且支持单库独立配置 `dreamMode` / `embeddingMode`（`inherit` / `host-tier2` / `local-only` / `off`）与 `strictLock`。
-- **多端统一可视化控制面板**：单文件前端 `dist/ui/dashboard.html` 同时服务 **Antigravity / Claude Desktop 原生 SEP-1865 MCP App**、**DeepSeek Harness 左侧栏原生「Obsidiary」面板** 与 **本地 Web UI**（`http://127.0.0.1:4319`，仅监听回环地址并强制 CSRF + Origin 校验）。
+- **工作区专属记忆库（Workspace Vaults）**：为任意私密或独立项目 1 对 1 绑定存放于工作区外部的物理隔离 Obsidian 仓库（`~/.obsidiary/vaults/<slug>/`），对项目 Git 零污染、非本工作区默认完全隐身、服务端双向防串台硬护栏，且支持单库独立配置 `dreamMode`（`inherit` / `host-tier2` / `local-only`）、`embeddingMode`（`inherit` / `local-only` / `off`）与 `strictLock`。
+- **多端统一可视化控制面板**：单文件前端 `dist/ui/dashboard.html`，内置 **中 / EN 双语即时切换**（自动识别浏览器语言 + 右上角手动切换），同时服务 **Antigravity / Claude Desktop 原生 SEP-1865 MCP App**、**DeepSeek Harness 左侧栏原生「Obsidiary」面板** 与 **本地 Web UI**（`http://127.0.0.1:4319`，仅监听回环地址并强制 CSRF + Origin 校验）。
 
 ## 系统架构
 
@@ -205,8 +207,8 @@ obsidiary embed-config --provider openai --base-url https://api.openai.com/v1 --
 
 ### 隐私红线
 
-- **私密笔记硬隔离**：任何含 `visibility: private`、`#private` 标签或路径/文件名含 `private` 的笔记，**绝不会**被 MCP 工具、`MEMORY.md`、语义向量、自动预召回或 Auto-Dream LLM 读取或外发。
-- **工作区零外发钳制**：开启 `--mode local-only`（或 `--embedding-mode local-only`）后，不仅禁止该库调用远端云端向量/整理模型，在工作区内触发自动预召回时也会同步跳过全局库的远端向量查询，防止提问文本顺带外发。
+- **私密笔记硬隔离**：无论是否带有 YAML Frontmatter，任何含 `visibility: private`、`tags: [private]`、`#private` 标签或路径/文件名含 `private` 的笔记，**绝不会**被 MCP 读写工具、`MEMORY.md`、语义向量、自动预召回、Auto-Dream LLM 以及默认 Git 历史/控制面板视图读取、修改或外发。
+- **单笔记与工作区零云端外发**：单条笔记标记 `visibility: local-only` 或工作区库开启 `--mode local-only`（或 `--embedding-mode local-only`）后，均严格禁止远端云端向量与 Dream LLM（含 `fastBaseUrl`）外发；在 `local-only` 工作区内触发自动预召回时也会同步跳过全局库的远端向量查询，防止提问文本顺带外发。
 
 ## 常用 CLI 速查
 

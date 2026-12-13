@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import zlib from 'node:zlib';
 import { formatLocalIsoTimestamp, toForwardSlash } from '../config.js';
 import type { MemoryVisibility } from '../types.js';
+import { parseMemoryMarkdown } from './frontmatter.js';
 
 export type HistoryActionKind =
   | 'create'
@@ -86,6 +87,19 @@ const MAX_LCS_LINES = 400;
 
 function sha256Hex(text: string): string {
   return crypto.createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+function isContentPrivate(content: string | null, relPath: string): boolean {
+  if (content === null) return false;
+  try {
+    const parsed = parseMemoryMarkdown(content, relPath, relPath, {
+      mtimeMs: 0,
+      size: Buffer.byteLength(content, 'utf8'),
+    });
+    return parsed.meta.visibility === 'private';
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -204,15 +218,71 @@ export class ObsidiaryHistoryDatabase {
 
   constructor(dbPath: string) {
     this.dbPath = dbPath;
-    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    if (dbPath !== ':memory:') {
+      const dir = path.dirname(dbPath);
+      fs.mkdirSync(dir, { recursive: true });
+      if (process.platform !== 'win32') {
+        try {
+          const base = path.basename(dir);
+          if (base === '.obsidiary') {
+            fs.chmodSync(dir, 0o700);
+          } else if (base === 'history' && path.basename(path.dirname(dir)) === '.obsidiary') {
+            fs.chmodSync(dir, 0o700);
+            fs.chmodSync(path.dirname(dir), 0o700);
+          }
+        } catch {
+          // Ignore chmod errors on restricted or virtual filesystems
+        }
+      }
+    }
+
+    const isExistingNonEmpty =
+      dbPath !== ':memory:' && fs.existsSync(dbPath) && fs.statSync(dbPath).size > 0;
     this.db = new DatabaseSync(dbPath);
-    this.db.exec(`
-      PRAGMA journal_mode = WAL;
-      PRAGMA synchronous = NORMAL;
-      PRAGMA busy_timeout = 5000;
-      PRAGMA auto_vacuum = INCREMENTAL;
-    `);
-    this.initSchema();
+    try {
+      this.db.exec('PRAGMA busy_timeout = 5000;');
+      let needsAutoVacuumMigration = false;
+      if (isExistingNonEmpty) {
+        const avRow = this.db.prepare('PRAGMA auto_vacuum;').get() as
+          | { auto_vacuum?: number }
+          | undefined;
+        needsAutoVacuumMigration = Number(avRow?.auto_vacuum ?? 0) === 0;
+      }
+      this.db.exec('PRAGMA auto_vacuum = INCREMENTAL;');
+      if (needsAutoVacuumMigration) {
+        try {
+          this.db.exec('VACUUM;');
+        } catch {
+          // Ignore VACUUM contention if another process holds a lock
+        }
+      }
+      this.db.exec('PRAGMA journal_mode = WAL;');
+      this.db.exec('PRAGMA synchronous = NORMAL;');
+      this.initSchema();
+    } catch (err) {
+      try {
+        this.db.close();
+      } catch {
+        // Ignore close errors during constructor failure cleanup
+      }
+      throw err;
+    }
+  }
+
+  private runInImmediateTransaction<T>(fn: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // Ignore rollback errors if SQLite already aborted the transaction
+      }
+      throw err;
+    }
   }
 
   private initSchema(): void {
@@ -247,8 +317,8 @@ export class ObsidiaryHistoryDatabase {
     this.db.close();
   }
 
-  private putBlob(content: string): string {
-    const hash = sha256Hex(content);
+  private putBlob(content: string, precomputedHash?: string): string {
+    const hash = precomputedHash ?? sha256Hex(content);
     const existing = this.db
       .prepare('SELECT 1 FROM blobs WHERE sha256 = ?')
       .get(hash) as { 1: number } | undefined;
@@ -279,44 +349,98 @@ export class ObsidiaryHistoryDatabase {
       return undefined;
     }
 
-    const beforeSha = beforeStr !== null ? this.putBlob(beforeStr) : null;
-    const afterSha = afterStr !== null ? this.putBlob(afterStr) : null;
-    // Skip no-op revisions where before and after are byte-identical
+    // Skip no-op revisions BEFORE inserting blobs so identical before/after never leaks orphan blobs
+    if (beforeStr !== null && afterStr !== null && beforeStr === afterStr) {
+      return undefined;
+    }
+    const beforeSha = beforeStr !== null ? sha256Hex(beforeStr) : null;
+    const afterSha = afterStr !== null ? sha256Hex(afterStr) : null;
     if (beforeSha !== null && beforeSha === afterSha) {
       return undefined;
     }
 
-    const res = this.db
-      .prepare(`
-        INSERT INTO revisions (
-          created_at, note_id, rel_path, title, action, message,
-          source_agent, before_sha256, after_sha256, visibility
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `)
-      .run(
-        input.createdAt ?? formatLocalIsoTimestamp(),
-        input.noteId ?? null,
-        toForwardSlash(input.relPath).replace(/^\/+/, ''),
-        input.title,
-        input.action,
-        input.message,
-        input.sourceAgent ?? 'obsidiary',
-        beforeSha,
-        afterSha,
-        input.visibility ?? 'shared',
-      );
-    return Number(res.lastInsertRowid);
+    const cleanRelPath = toForwardSlash(input.relPath).replace(/^\/+/, '');
+    const afterIsPrivate =
+      input.visibility === 'private' || isContentPrivate(afterStr, cleanRelPath);
+    const beforeIsPrivate = isContentPrivate(beforeStr, cleanRelPath);
+    const effectiveVisibility: MemoryVisibility =
+      afterIsPrivate || beforeIsPrivate ? 'private' : (input.visibility ?? 'shared');
+
+    return this.runInImmediateTransaction(() => {
+      if (beforeStr !== null && beforeSha !== null) {
+        this.putBlob(beforeStr, beforeSha);
+      }
+      if (afterStr !== null && afterSha !== null) {
+        this.putBlob(afterStr, afterSha);
+      }
+
+      const res = this.db
+        .prepare(`
+          INSERT INTO revisions (
+            created_at, note_id, rel_path, title, action, message,
+            source_agent, before_sha256, after_sha256, visibility
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+        .run(
+          input.createdAt ?? formatLocalIsoTimestamp(),
+          input.noteId ?? null,
+          cleanRelPath,
+          input.title,
+          input.action,
+          input.message,
+          input.sourceAgent ?? 'obsidiary',
+          beforeSha,
+          afterSha,
+          effectiveVisibility,
+        );
+
+      // When a note becomes private, retroactively upgrade all prior revisions so private content never leaks
+      if (afterIsPrivate) {
+        if (input.noteId) {
+          this.db
+            .prepare(
+              "UPDATE revisions SET visibility = 'private' WHERE visibility != 'private' AND (note_id = ? OR LOWER(rel_path) = LOWER(?))",
+            )
+            .run(input.noteId, cleanRelPath);
+        } else {
+          this.db
+            .prepare(
+              "UPDATE revisions SET visibility = 'private' WHERE visibility != 'private' AND LOWER(rel_path) = LOWER(?)",
+            )
+            .run(cleanRelPath);
+        }
+      }
+
+      return Number(res.lastInsertRowid);
+    });
   }
 
-  getStats(): HistoryStats {
-    const revRow = this.db
-      .prepare('SELECT COUNT(*) AS cnt FROM revisions')
-      .get() as { cnt: number } | undefined;
-    const blobRow = this.db
-      .prepare(
-        'SELECT COUNT(*) AS cnt, COALESCE(SUM(LENGTH(compressed)), 0) AS comp, COALESCE(SUM(raw_bytes), 0) AS raw FROM blobs',
-      )
-      .get() as { cnt: number; comp: number; raw: number } | undefined;
+  getStats(options?: { includePrivate?: boolean }): HistoryStats {
+    const includePrivate = options?.includePrivate ?? true;
+    const revRow = (
+      includePrivate
+        ? this.db.prepare('SELECT COUNT(*) AS cnt FROM revisions').get()
+        : this.db.prepare("SELECT COUNT(*) AS cnt FROM revisions WHERE visibility != 'private'").get()
+    ) as { cnt: number } | undefined;
+    const blobRow = (
+      includePrivate
+        ? this.db
+            .prepare(
+              'SELECT COUNT(*) AS cnt, COALESCE(SUM(LENGTH(compressed)), 0) AS comp, COALESCE(SUM(raw_bytes), 0) AS raw FROM blobs',
+            )
+            .get()
+        : this.db
+            .prepare(`
+              SELECT COUNT(*) AS cnt, COALESCE(SUM(LENGTH(compressed)), 0) AS comp, COALESCE(SUM(raw_bytes), 0) AS raw
+              FROM blobs
+              WHERE sha256 IN (
+                SELECT before_sha256 FROM revisions WHERE visibility != 'private' AND before_sha256 IS NOT NULL
+                UNION
+                SELECT after_sha256 FROM revisions WHERE visibility != 'private' AND after_sha256 IS NOT NULL
+              )
+            `)
+            .get()
+    ) as { cnt: number; comp: number; raw: number } | undefined;
     let dbFileBytes = 0;
     try {
       dbFileBytes = fs.statSync(this.dbPath).size;
@@ -348,8 +472,16 @@ export class ObsidiaryHistoryDatabase {
     offset: number;
     revisions: HistoryRevisionSummary[];
   } {
-    const limit = Math.max(1, Math.min(200, Math.floor(options?.limit ?? 40)));
-    const offset = Math.max(0, Math.floor(options?.offset ?? 0));
+    const rawLimit = options?.limit;
+    const limit =
+      typeof rawLimit === 'number' && Number.isFinite(rawLimit)
+        ? Math.max(1, Math.min(200, Math.floor(rawLimit)))
+        : 40;
+    const rawOffset = options?.offset;
+    const offset =
+      typeof rawOffset === 'number' && Number.isFinite(rawOffset)
+        ? Math.max(0, Math.floor(rawOffset))
+        : 0;
     const includePrivate = Boolean(options?.includePrivate);
     const cleanRel = options?.relPath?.trim()
       ? toForwardSlash(options.relPath.trim()).replace(/^\/+/, '').toLowerCase()
@@ -432,7 +564,7 @@ export class ObsidiaryHistoryDatabase {
     }[];
 
     return {
-      stats: this.getStats(),
+      stats: this.getStats({ includePrivate: Boolean(options?.includePrivate) }),
       totalMatched,
       limit,
       offset,
@@ -625,20 +757,16 @@ export class ObsidiaryHistoryDatabase {
       ? this.db.prepare('DELETE FROM revisions WHERE id = ?')
       : this.db.prepare("DELETE FROM revisions WHERE id = ? AND visibility != 'private'");
 
-    let deletedRevisions = 0;
-    this.db.exec('BEGIN');
-    try {
+    const { deletedRevisions, deletedBlobs } = this.runInImmediateTransaction(() => {
+      let delRevs = 0;
       for (const id of cleanIds) {
         const res = delStmt.run(id);
-        deletedRevisions += Number(res.changes ?? 0);
+        delRevs += Number(res.changes ?? 0);
       }
-      this.db.exec('COMMIT');
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
-    }
+      const delBlobs = delRevs > 0 ? this.purgeOrphanBlobs() : 0;
+      return { deletedRevisions: delRevs, deletedBlobs: delBlobs };
+    });
 
-    const deletedBlobs = deletedRevisions > 0 ? this.purgeOrphanBlobs() : 0;
     if (deletedRevisions > 0 || deletedBlobs > 0) {
       try {
         this.db.exec('PRAGMA incremental_vacuum;');
@@ -668,81 +796,94 @@ export class ObsidiaryHistoryDatabase {
     maxTotalBytes: number;
     nowMs?: number;
   }): HistoryPruneSummary {
-    const maxPerNote = Math.max(1, Math.floor(policy.maxRevisionsPerNote));
-    const retentionDays = Math.max(1, Math.floor(policy.retentionDays));
-    const maxTotalBytes = Math.max(64 * 1024, Math.floor(policy.maxTotalBytes));
-    const nowMs = policy.nowMs ?? Date.now();
+    const maxPerNote = Number.isFinite(policy.maxRevisionsPerNote)
+      ? Math.max(1, Math.floor(policy.maxRevisionsPerNote))
+      : 30;
+    const retentionDays = Number.isFinite(policy.retentionDays)
+      ? Math.max(1, Math.floor(policy.retentionDays))
+      : 90;
+    const maxTotalBytes = Number.isFinite(policy.maxTotalBytes)
+      ? Math.max(64 * 1024, Math.floor(policy.maxTotalBytes))
+      : 50 * 1024 * 1024;
+    const nowMs =
+      typeof policy.nowMs === 'number' && Number.isFinite(policy.nowMs)
+        ? policy.nowMs
+        : Date.now();
 
-    let deletedRevisions = 0;
+    const { deletedRevisions, deletedBlobs } = this.runInImmediateTransaction(() => {
+      let delRevs = 0;
 
-    // 1. Cap revisions per rel_path (keep newest `maxPerNote`)
-    const groups = this.db
-      .prepare('SELECT rel_path, COUNT(*) AS cnt FROM revisions GROUP BY rel_path HAVING cnt > ?')
-      .all(maxPerNote) as unknown as { rel_path: string; cnt: number }[];
+      // 1. Cap revisions per rel_path (keep newest `maxPerNote`)
+      const groups = this.db
+        .prepare('SELECT rel_path, COUNT(*) AS cnt FROM revisions GROUP BY rel_path HAVING cnt > ?')
+        .all(maxPerNote) as unknown as { rel_path: string; cnt: number }[];
 
-    for (const g of groups) {
-      const del = this.db
-        .prepare(`
-          DELETE FROM revisions
-          WHERE rel_path = ?
-            AND id NOT IN (
-              SELECT id FROM revisions WHERE rel_path = ? ORDER BY id DESC LIMIT ?
-            )
-        `)
-        .run(g.rel_path, g.rel_path, maxPerNote);
-      deletedRevisions += Number(del.changes ?? 0);
-    }
-
-    // 2. Delete revisions older than retentionDays (comparing parsed timestamps accurately across offsets)
-    const cutoffMs = nowMs - retentionDays * 24 * 60 * 60 * 1000;
-    const allDates = this.db
-      .prepare('SELECT id, created_at FROM revisions ORDER BY id ASC')
-      .all() as unknown as { id: number; created_at: string }[];
-    const expiredIds: number[] = [];
-    for (const row of allDates) {
-      const ts = Date.parse(row.created_at);
-      if (Number.isFinite(ts) && ts < cutoffMs) {
-        expiredIds.push(row.id);
+      for (const g of groups) {
+        const del = this.db
+          .prepare(`
+            DELETE FROM revisions
+            WHERE rel_path = ?
+              AND id NOT IN (
+                SELECT id FROM revisions WHERE rel_path = ? ORDER BY id DESC LIMIT ?
+              )
+          `)
+          .run(g.rel_path, g.rel_path, maxPerNote);
+        delRevs += Number(del.changes ?? 0);
       }
-    }
-    if (expiredIds.length > 0) {
-      const delStmt = this.db.prepare('DELETE FROM revisions WHERE id = ?');
-      this.db.exec('BEGIN');
-      try {
+
+      // 2. Delete revisions older than retentionDays (comparing parsed timestamps accurately across offsets)
+      const cutoffMs = nowMs - retentionDays * 24 * 60 * 60 * 1000;
+      const allDates = this.db
+        .prepare('SELECT id, created_at FROM revisions ORDER BY id ASC')
+        .all() as unknown as { id: number; created_at: string }[];
+      const expiredIds: number[] = [];
+      for (const row of allDates) {
+        const ts = Date.parse(row.created_at);
+        if (Number.isFinite(ts) && ts < cutoffMs) {
+          expiredIds.push(row.id);
+        }
+      }
+      if (expiredIds.length > 0) {
+        const delStmt = this.db.prepare('DELETE FROM revisions WHERE id = ?');
         for (const id of expiredIds) {
           const res = delStmt.run(id);
-          deletedRevisions += Number(res.changes ?? 0);
+          delRevs += Number(res.changes ?? 0);
         }
-        this.db.exec('COMMIT');
-      } catch (err) {
-        this.db.exec('ROLLBACK');
-        throw err;
       }
-    }
 
-    let deletedBlobs = this.purgeOrphanBlobs();
+      let delBlobs = this.purgeOrphanBlobs();
 
-    // 3. Enforce total compressed byte budget by trimming oldest revisions in small batches
-    let guard = 0;
-    while (guard < 50) {
-      guard++;
-      const compRow = this.db
-        .prepare('SELECT COALESCE(SUM(LENGTH(compressed)), 0) AS comp FROM blobs')
-        .get() as { comp: number } | undefined;
-      if ((compRow?.comp ?? 0) <= maxTotalBytes) break;
+      // 3. Enforce total compressed byte budget by trimming oldest revisions in batches
+      let guard = 0;
+      while (guard < 250) {
+        guard++;
+        const compRow = this.db
+          .prepare('SELECT COALESCE(SUM(LENGTH(compressed)), 0) AS comp FROM blobs')
+          .get() as { comp: number } | undefined;
+        if ((compRow?.comp ?? 0) <= maxTotalBytes) break;
 
-      const oldest = this.db
-        .prepare('SELECT id FROM revisions ORDER BY id ASC LIMIT 10')
-        .all() as unknown as { id: number }[];
-      if (oldest.length === 0) break;
+        const countRow = this.db
+          .prepare('SELECT COUNT(*) AS cnt FROM revisions')
+          .get() as { cnt: number } | undefined;
+        const remaining = countRow?.cnt ?? 0;
+        if (remaining === 0) break;
 
-      const placeholders = oldest.map(() => '?').join(', ');
-      const del = this.db
-        .prepare(`DELETE FROM revisions WHERE id IN (${placeholders})`)
-        .run(...oldest.map((o) => o.id));
-      deletedRevisions += Number(del.changes ?? 0);
-      deletedBlobs += this.purgeOrphanBlobs();
-    }
+        const batchSize = remaining > 200 ? 100 : 10;
+        const oldest = this.db
+          .prepare('SELECT id FROM revisions ORDER BY id ASC LIMIT ?')
+          .all(batchSize) as unknown as { id: number }[];
+        if (oldest.length === 0) break;
+
+        const placeholders = oldest.map(() => '?').join(', ');
+        const del = this.db
+          .prepare(`DELETE FROM revisions WHERE id IN (${placeholders})`)
+          .run(...oldest.map((o) => o.id));
+        delRevs += Number(del.changes ?? 0);
+        delBlobs += this.purgeOrphanBlobs();
+      }
+
+      return { deletedRevisions: delRevs, deletedBlobs: delBlobs };
+    });
 
     if (deletedRevisions > 0 || deletedBlobs > 0) {
       try {

@@ -126,26 +126,35 @@ export async function probeLocalUiHealth(
   }
 }
 
-function isLoopbackHostHeader(hostHeader: string | undefined): boolean {
+class PayloadTooLargeError extends Error {
+  readonly statusCode = 413;
+  constructor() {
+    super('Request payload exceeds 1 MiB limit');
+    this.name = 'PayloadTooLargeError';
+  }
+}
+
+function isLoopbackHostHeader(hostHeader: string | undefined, expectedPort?: number): boolean {
   if (!hostHeader) return false;
   const clean = hostHeader.trim().toLowerCase();
-  return (
-    clean === '127.0.0.1' ||
-    clean.startsWith('127.0.0.1:') ||
-    clean === 'localhost' ||
-    clean.startsWith('localhost:') ||
-    clean === '[::1]' ||
-    clean.startsWith('[::1]:')
-  );
+  const match = /^(127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$/.exec(clean);
+  if (!match) return false;
+  if (match[2] !== undefined) {
+    const port = Number(match[2]);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+    if (expectedPort !== undefined && expectedPort > 0 && port !== expectedPort) return false;
+  }
+  return true;
 }
 
 function isAllowedOrigin(origin: string | undefined, expectedPort: number): boolean {
   if (!origin) return true;
   try {
     const parsed = new URL(origin);
+    if (parsed.protocol !== 'http:') return false;
     const h = parsed.hostname.toLowerCase();
     const isLoopback = h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]';
-    const portMatch = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80)) === expectedPort;
+    const portMatch = Number(parsed.port || 80) === expectedPort;
     return isLoopback && portMatch;
   } catch {
     return false;
@@ -159,7 +168,7 @@ async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
     if (total > MAX_BODY_BYTES) {
-      throw new Error('Request payload exceeds 1 MiB limit');
+      throw new PayloadTooLargeError();
     }
     chunks.push(buf);
   }
@@ -168,12 +177,26 @@ async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
   return JSON.parse(raw);
 }
 
-function writeJson(res: http.ServerResponse, statusCode: number, payload: unknown): void {
+function timingSafeEqualString(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.byteLength !== bufB.byteLength) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function writeJson(
+  res: http.ServerResponse,
+  statusCode: number,
+  payload: unknown,
+  extraHeaders?: Record<string, string>,
+): void {
+  if (res.headersSent || res.writableEnded) return;
   const body = JSON.stringify(payload);
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
+    ...(extraHeaders ?? {}),
   });
   res.end(body);
 }
@@ -189,17 +212,18 @@ export async function startLocalUiServer(
   const csrfToken = crypto.randomBytes(24).toString('hex');
   const buildFingerprint = computeUiBuildFingerprint(options.projectRoot);
   const startedAt = new Date().toISOString();
+  const urlHost = host.includes(':') ? `[${host}]` : host;
   let boundPort = options.port ?? 4319;
 
   const server = http.createServer((req, res) => {
     void (async () => {
       try {
-        if (!isLoopbackHostHeader(req.headers.host)) {
+        if (!isLoopbackHostHeader(req.headers.host, boundPort)) {
           writeJson(res, 403, { ok: false, error: 'Forbidden host header' });
           return;
         }
 
-        const reqUrl = new URL(req.url ?? '/', `http://${host}:${boundPort}`);
+        const reqUrl = new URL(req.url ?? '/', `http://${urlHost}:${boundPort}`);
         const method = (req.method ?? 'GET').toUpperCase();
 
         if (method === 'GET' && reqUrl.pathname === '/health') {
@@ -215,9 +239,11 @@ export async function startLocalUiServer(
         }
 
         if (method === 'GET' && (reqUrl.pathname === '/' || reqUrl.pathname === '/index.html')) {
+          const cspNonce = crypto.randomBytes(16).toString('base64');
           const html = loadDashboardHtml({
             projectRoot: options.projectRoot,
             csrfToken,
+            cspNonce,
           });
           res.writeHead(200, {
             'Content-Type': 'text/html; charset=utf-8',
@@ -225,20 +251,28 @@ export async function startLocalUiServer(
             'X-Content-Type-Options': 'nosniff',
             'X-Frame-Options': 'DENY',
             'Content-Security-Policy':
-              "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'self'; base-uri 'none'; form-action 'self';",
+              `default-src 'none'; script-src 'nonce-${cspNonce}'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self';`,
           });
           res.end(html);
           return;
         }
 
         if (method === 'POST' && reqUrl.pathname === '/api/action') {
+          const secFetchSite =
+            typeof req.headers['sec-fetch-site'] === 'string'
+              ? req.headers['sec-fetch-site'].trim().toLowerCase()
+              : undefined;
+          if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+            writeJson(res, 403, { ok: false, error: 'Cross-site request rejected' });
+            return;
+          }
           const origin = req.headers.origin;
           if (!isAllowedOrigin(origin, boundPort)) {
             writeJson(res, 403, { ok: false, error: 'Cross-origin request rejected' });
             return;
           }
           const suppliedToken = req.headers['x-obsidiary-token'];
-          if (typeof suppliedToken !== 'string' || suppliedToken !== csrfToken) {
+          if (typeof suppliedToken !== 'string' || !timingSafeEqualString(suppliedToken, csrfToken)) {
             writeJson(res, 403, { ok: false, error: 'Invalid or missing X-Obsidiary-Token' });
             return;
           }
@@ -266,8 +300,15 @@ export async function startLocalUiServer(
 
         writeJson(res, 404, { ok: false, error: 'Not found' });
       } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          writeJson(res, 413, { ok: false, error: err.message }, { Connection: 'close' });
+          req.destroy();
+          return;
+        }
         const message = err instanceof Error ? err.message : String(err);
-        writeJson(res, 400, { ok: false, error: message });
+        if (!res.headersSent && !res.writableEnded) {
+          writeJson(res, 400, { ok: false, error: message });
+        }
       }
     })();
   });
@@ -284,7 +325,7 @@ export async function startLocalUiServer(
     });
   });
 
-  const url = `http://${host}:${boundPort}`;
+  const url = `http://${urlHost}:${boundPort}`;
   return {
     url,
     port: boundPort,
@@ -296,6 +337,8 @@ export async function startLocalUiServer(
     close: () =>
       new Promise<void>((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()));
+        server.closeIdleConnections?.();
+        server.closeAllConnections?.();
       }),
   };
 }

@@ -1,7 +1,7 @@
-import fs from 'node:fs';
 import { resolveConfig } from '../config.js';
 import { runPreRecallForPrompt } from './pre-recall-core.js';
 import { buildDualVaultSessionStartData } from './session-start-core.js';
+import { readHookStdinJson } from './stdin.js';
 import { evaluateAndSpawnStopDream } from './stop-dream-core.js';
 
 export type CodexHookEvent = 'session-start' | 'user-prompt-submit' | 'stop';
@@ -71,9 +71,6 @@ export async function processCodexHook(
       ? { vaultPath: options.vaultPathOverride, gitAutoSnapshot: false, syncDshAgentsMd: false }
       : { gitAutoSnapshot: false, syncDshAgentsMd: false },
   );
-  if (!fs.existsSync(config.vaultPath)) {
-    return {};
-  }
 
   const nowMs = options?.nowMs ?? Date.now();
 
@@ -147,12 +144,7 @@ export async function runCodexHookCli(argv: string[]): Promise<void> {
         ? rawEvent
         : 'session-start';
 
-    const chunks: Buffer[] = [];
-    for await (const chunk of process.stdin) {
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-    }
-    const raw = Buffer.concat(chunks).toString('utf8').trim();
-    const payload: CodexHookPayload = raw ? JSON.parse(raw) : {};
+    const payload = await readHookStdinJson<CodexHookPayload>();
     const out = await processCodexHook(
       event,
       payload,

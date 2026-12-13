@@ -49,6 +49,8 @@ export function computeUiBuildFingerprint(projectRoot?: string): string {
 export function loadDashboardHtml(options?: {
   projectRoot?: string;
   csrfToken?: string;
+  appToken?: string;
+  cspNonce?: string;
 }): string {
   const htmlPath = resolveDashboardHtmlPath(options?.projectRoot);
   if (!fs.existsSync(htmlPath)) {
@@ -57,14 +59,50 @@ export function loadDashboardHtml(options?: {
     );
   }
   let html = fs.readFileSync(htmlPath, 'utf8');
-  if (options?.csrfToken) {
+
+  let metaTag: string | undefined;
+  if (options?.appToken) {
+    const safeToken = options.appToken.replace(/[^a-zA-Z0-9_-]/g, '');
+    if (safeToken) {
+      metaTag = `<meta name="obsidiary-app-token" content="${safeToken}">`;
+    }
+  } else if (options?.csrfToken) {
     const safeToken = options.csrfToken.replace(/[^a-zA-Z0-9_-]/g, '');
-    const metaTag = `<meta name="obsidiary-csrf" content="${safeToken}">`;
-    if (html.includes('</head>')) {
-      html = html.replace('</head>', `  ${metaTag}\n</head>`);
-    } else {
-      html = `${metaTag}\n${html}`;
+    if (safeToken) {
+      metaTag = `<meta name="obsidiary-csrf" content="${safeToken}">`;
     }
   }
+
+  if (metaTag) {
+    // Inject right after <meta charset="utf-8"> (or <head>) so inline <head> boot scripts
+    // can immediately detect meta[name="obsidiary-csrf"] / meta[name="obsidiary-app-token"].
+    const injectedTag = metaTag;
+    if (html.includes('<meta charset="utf-8">')) {
+      html = html.replace('<meta charset="utf-8">', () => `<meta charset="utf-8">\n  ${injectedTag}`);
+    } else if (html.includes('<head>')) {
+      html = html.replace('<head>', () => `<head>\n  ${injectedTag}`);
+    } else if (html.includes('</head>')) {
+      html = html.replace('</head>', () => `  ${injectedTag}\n</head>`);
+    } else {
+      html = `${injectedTag}\n${html}`;
+    }
+  }
+
+  if (options?.cspNonce) {
+    const safeNonce = options.cspNonce.replace(/[^a-zA-Z0-9+/=_-]/g, '');
+    if (safeNonce) {
+      html = html.replace(
+        /<script(\s[^>]*)?>([\s\S]*?)<\/script>/gi,
+        (match, attrs: string | undefined, body: string) => {
+          const attrStr = attrs ?? '';
+          if (/\bnonce\s*=/i.test(attrStr)) {
+            return match;
+          }
+          return `<script${attrStr} nonce="${safeNonce}">${body}</script>`;
+        },
+      );
+    }
+  }
+
   return html;
 }

@@ -21,6 +21,7 @@ import {
   type WorkspaceVaultEmbeddingMode,
   type WorkspaceVaultEngineMode,
 } from './types.js';
+import { atomicWriteFileSync, withVaultWriteLock } from './vault/lock.js';
 
 export interface ResolvedHistoryConfig {
   backend: SnapshotBackend;
@@ -155,6 +156,8 @@ export function formatLocalDate(date = new Date()): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 }
 
+const WINDOWS_RESERVED_FILENAME_REGEX = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
+
 export function slugify(input: string): string {
   const trimmed = input.trim().toLowerCase();
   // Preserve CJK characters, ASCII alphanumerics, and hyphens so Chinese filenames stay clean and readable in Obsidian
@@ -164,10 +167,9 @@ export function slugify(input: string): string {
     .replace(/[^\p{L}\p{N}_-]+/gu, '-')
     .replace(/-+/g, '-')
     .replace(/^-|-$/g, '');
-  return cleaned.slice(0, 80) || 'untitled';
+  const clipped = cleaned.slice(0, 80) || 'untitled';
+  return WINDOWS_RESERVED_FILENAME_REGEX.test(clipped) ? `ws-${clipped}` : clipped;
 }
-
-const WINDOWS_RESERVED_FILENAME_REGEX = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
 
 /**
  * Produces an Obsidian-friendly, cross-platform safe note filename stem that preserves
@@ -179,12 +181,17 @@ export function sanitizeNoteFilename(input: string): string {
     .trim()
     .replace(/[<>:"/\\|?*\u0000-\u001f#[\]^]+/g, ' ')
     .replace(/\s+/g, ' ')
+    .replace(/^[. ]+/, '')
     .replace(/[. ]+$/g, '')
     .trim();
   if (!cleaned) return 'untitled';
-  const clipped = cleaned.slice(0, 80).replace(/[. ]+$/g, '').trim();
+  const clipped = cleaned.slice(0, 80).replace(/^[. ]+/, '').replace(/[. ]+$/g, '').trim();
   if (!clipped) return 'untitled';
-  return WINDOWS_RESERVED_FILENAME_REGEX.test(clipped) ? `${clipped} note` : clipped;
+  const baseStem = (clipped.split('.')[0] ?? '').trim();
+  if (!WINDOWS_RESERVED_FILENAME_REGEX.test(baseStem)) {
+    return clipped;
+  }
+  return clipped.includes('.') ? `note-${clipped}` : `${clipped} note`;
 }
 
 export function toMemoryUri(relPath: string, vaultSlug?: string): string {
@@ -196,12 +203,21 @@ export function toMemoryUri(relPath: string, vaultSlug?: string): string {
   return `memory://${clean}`;
 }
 
+function safeDecodeUriComponent(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
 export function parseMemoryTarget(target: string): {
   kind: 'id' | 'relPath' | 'title';
   value: string;
   vaultSlug?: string;
 } {
-  const trimmed = target.trim().replace(/^\[\[/, '').replace(/\]\]$/, '').split('|')[0]?.trim() ?? '';
+  const withoutWikilink = target.trim().replace(/^\[\[/, '').replace(/\]\]$/, '').split('|')[0]?.trim() ?? '';
+  const trimmed = withoutWikilink.split('#')[0]?.trim() ?? '';
   if (trimmed.startsWith('memory://')) {
     let rest = trimmed.slice('memory://'.length).replace(/^\/+/, '');
     let vaultSlug: string | undefined;
@@ -218,21 +234,71 @@ export function parseMemoryTarget(target: string): {
     if (rest.startsWith('title/')) {
       return {
         kind: 'title',
-        value: decodeURIComponent(rest.slice(6)),
+        value: safeDecodeUriComponent(rest.slice(6)),
         ...(vaultSlug ? { vaultSlug } : {}),
       };
     }
-    const rel = rest.endsWith('.md') ? rest : `${rest}.md`;
+    const rel = /\.md$/i.test(rest) ? rest : `${rest}.md`;
     return { kind: 'relPath', value: toForwardSlash(rel), ...(vaultSlug ? { vaultSlug } : {}) };
   }
   if (/^(mem|note)_[a-zA-Z0-9_-]+$/.test(trimmed)) {
     return { kind: 'id', value: trimmed };
   }
-  if (trimmed.includes('/') || trimmed.includes('\\') || trimmed.endsWith('.md')) {
-    const rel = trimmed.endsWith('.md') ? trimmed : `${trimmed}.md`;
+  if (trimmed.includes('/') || trimmed.includes('\\') || /\.md$/i.test(trimmed)) {
+    const rel = /\.md$/i.test(trimmed) ? trimmed : `${trimmed}.md`;
     return { kind: 'relPath', value: toForwardSlash(rel).replace(/^\/+/, '') };
   }
   return { kind: 'title', value: trimmed };
+}
+
+function ensureSecureConfigDir(cfgDir: string): void {
+  if (process.platform !== 'win32') {
+    fs.mkdirSync(cfgDir, { recursive: true, mode: 0o700 });
+    const resolvedDir = path.resolve(cfgDir);
+    const isSharedRoot =
+      resolvedDir === path.resolve(os.tmpdir()) ||
+      resolvedDir === path.resolve(os.homedir()) ||
+      resolvedDir === path.parse(resolvedDir).root;
+    if (!isSharedRoot) {
+      try {
+        fs.chmodSync(cfgDir, 0o700);
+      } catch {
+        // Ignore chmod failures on filesystems that do not support POSIX permissions
+      }
+    }
+  } else {
+    fs.mkdirSync(cfgDir, { recursive: true });
+  }
+}
+
+export function loadUserConfigStrict(cfgPath = getUserConfigPath()): PersistedUserConfig {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(cfgPath, 'utf8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return {};
+    }
+    throw err;
+  }
+  if (!raw.trim()) {
+    return {};
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `Refusing to overwrite corrupt config file "${toForwardSlash(cfgPath)}" (invalid JSON: ${detail}). Please repair or restore config.json before saving.`,
+    );
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(
+      `Refusing to overwrite corrupt config file "${toForwardSlash(cfgPath)}" (expected a JSON object). Please repair or restore config.json before saving.`,
+    );
+  }
+  return parsed as PersistedUserConfig;
 }
 
 export function loadUserConfig(): PersistedUserConfig {
@@ -240,47 +306,60 @@ export function loadUserConfig(): PersistedUserConfig {
   if (!fs.existsSync(cfgPath)) return {};
   try {
     const raw = fs.readFileSync(cfgPath, 'utf8');
-    const parsed = JSON.parse(raw) as PersistedUserConfig;
-    return parsed && typeof parsed === 'object' ? parsed : {};
+    if (!raw.trim()) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as PersistedUserConfig)
+      : {};
   } catch {
     return {};
   }
 }
 
-export function writeUserConfigFile(cfg: PersistedUserConfig): void {
-  const cfgPath = getUserConfigPath();
+function writeUserConfigFileUnlocked(cfgPath: string, cfg: PersistedUserConfig): void {
   const cfgDir = path.dirname(cfgPath);
+  ensureSecureConfigDir(cfgDir);
   const serialized = JSON.stringify(cfg, null, 2) + '\n';
   if (process.platform !== 'win32') {
-    fs.mkdirSync(cfgDir, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(cfgPath, serialized, { encoding: 'utf8', mode: 0o600 });
+    atomicWriteFileSync(cfgPath, serialized, { mode: 0o600 });
     try {
       fs.chmodSync(cfgPath, 0o600);
     } catch {
       // Ignore chmod failures on filesystems that do not support POSIX permissions
     }
   } else {
-    fs.mkdirSync(cfgDir, { recursive: true });
-    fs.writeFileSync(cfgPath, serialized, 'utf8');
+    atomicWriteFileSync(cfgPath, serialized);
   }
 }
 
+export function writeUserConfigFile(cfg: PersistedUserConfig): void {
+  const cfgPath = getUserConfigPath();
+  ensureSecureConfigDir(path.dirname(cfgPath));
+  withVaultWriteLock(`${cfgPath}.lock`, () => {
+    writeUserConfigFileUnlocked(cfgPath, cfg);
+  });
+}
+
 export function saveUserConfig(patch: PersistedUserConfig): void {
-  const existing = loadUserConfig();
-  const merged: PersistedUserConfig = {
-    ...existing,
-    ...patch,
-    ...(patch.dream !== undefined
-      ? { dream: { ...(existing.dream ?? {}), ...patch.dream } }
-      : {}),
-    ...(patch.embedding !== undefined
-      ? { embedding: { ...(existing.embedding ?? {}), ...patch.embedding } }
-      : {}),
-    ...(patch.history !== undefined
-      ? { history: { ...(existing.history ?? {}), ...patch.history } }
-      : {}),
-  };
-  writeUserConfigFile(merged);
+  const cfgPath = getUserConfigPath();
+  ensureSecureConfigDir(path.dirname(cfgPath));
+  withVaultWriteLock(`${cfgPath}.lock`, () => {
+    const existing = loadUserConfigStrict(cfgPath);
+    const merged: PersistedUserConfig = {
+      ...existing,
+      ...patch,
+      ...(patch.dream !== undefined
+        ? { dream: { ...(existing.dream ?? {}), ...patch.dream } }
+        : {}),
+      ...(patch.embedding !== undefined
+        ? { embedding: { ...(existing.embedding ?? {}), ...patch.embedding } }
+        : {}),
+      ...(patch.history !== undefined
+        ? { history: { ...(existing.history ?? {}), ...patch.history } }
+        : {}),
+    };
+    writeUserConfigFileUnlocked(cfgPath, merged);
+  });
 }
 
 function parseReasoningEffort(raw?: string): DreamReasoningEffort | undefined {
@@ -629,12 +708,17 @@ export function resolveWorkspaceVaultConfig(
   baseConfig?: ObsidiaryConfig,
 ): ObsidiaryConfig {
   const base = baseConfig ?? resolveConfig({ syncDshAgentsMd: false });
+  const wsVaultPath = path.resolve(binding.vaultPath);
+  const wsObsidiaryDir = path.join(wsVaultPath, '.obsidiary');
+  const wsIndexPath = path.join(wsObsidiaryDir, 'index.sqlite');
+  const wsHistoryPath = path.join(wsObsidiaryDir, 'history.sqlite');
   const resolved = resolveConfig({
-    vaultPath: binding.vaultPath,
+    vaultPath: wsVaultPath,
     syncDshAgentsMd: false,
     dream: base.dream,
     embedding: base.embedding,
     history: base.history,
+    historyPath: wsHistoryPath,
   });
 
   const { dreamMode, embeddingMode } = resolveEffectiveWorkspaceVaultPolicies(binding);
@@ -663,10 +747,19 @@ export function resolveWorkspaceVaultConfig(
     const allowLocalDreamLlm = Boolean(
       resolved.dream.llm && isLocalEndpointUrl(resolved.dream.llm.baseUrl),
     );
+    let clampedLlm: DreamLlmEndpointConfig | undefined;
+    if (allowLocalDreamLlm && resolved.dream.llm) {
+      clampedLlm = { ...resolved.dream.llm };
+      if (clampedLlm.fastBaseUrl && !isLocalEndpointUrl(clampedLlm.fastBaseUrl)) {
+        delete clampedLlm.fastBaseUrl;
+        delete clampedLlm.fastApiKey;
+        delete clampedLlm.fastApiKeyEnv;
+      }
+    }
     dream = {
       ...resolved.dream,
       tier2HostDelegation: false,
-      ...(allowLocalDreamLlm && resolved.dream.llm ? { llm: resolved.dream.llm } : { llm: undefined }),
+      ...(clampedLlm ? { llm: clampedLlm } : { llm: undefined }),
     };
   } else if (dreamMode === 'host-tier2') {
     dream = {
@@ -678,6 +771,11 @@ export function resolveWorkspaceVaultConfig(
 
   return {
     ...resolved,
+    indexPath: wsIndexPath,
+    history: {
+      ...resolved.history,
+      historyPath: wsHistoryPath,
+    },
     workspaceVaultSlug: binding.slug,
     syncDshAgentsMd: false,
     embedding,

@@ -5,14 +5,19 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { createObsidiaryMcpServer } from '../src/mcp/server.js';
 import { runCli } from '../src/cli/index.js';
 import {
   isLocalEndpointUrl,
+  loadUserConfig,
   parseMemoryTarget,
   resolveConfig,
   resolveWorkspaceVaultConfig,
+  sanitizeNoteFilename,
   saveUserConfig,
+  slugify,
   toForwardSlash,
   toMemoryUri,
 } from '../src/config.js';
@@ -47,8 +52,10 @@ function withIsolatedConfig<T>(fn: (env: { dir: string; configPath: string; glob
   const globalVaultPath = path.join(dir, 'global-vault');
   const prevCfg = process.env.OBSIDIARY_CONFIG_PATH;
   const prevVault = process.env.OBSIDIARY_VAULT_PATH;
+  const prevDisableDream = process.env.OBSIDIARY_DISABLE_BACKGROUND_DREAM;
   process.env.OBSIDIARY_CONFIG_PATH = configPath;
   process.env.OBSIDIARY_VAULT_PATH = globalVaultPath;
+  process.env.OBSIDIARY_DISABLE_BACKGROUND_DREAM = '1';
 
   saveUserConfig({ vaultPath: globalVaultPath });
   const initSvc = new ObsidiaryService(
@@ -62,6 +69,8 @@ function withIsolatedConfig<T>(fn: (env: { dir: string; configPath: string; glob
     else process.env.OBSIDIARY_CONFIG_PATH = prevCfg;
     if (prevVault === undefined) delete process.env.OBSIDIARY_VAULT_PATH;
     else process.env.OBSIDIARY_VAULT_PATH = prevVault;
+    if (prevDisableDream === undefined) delete process.env.OBSIDIARY_DISABLE_BACKGROUND_DREAM;
+    else process.env.OBSIDIARY_DISABLE_BACKGROUND_DREAM = prevDisableDream;
     fs.rmSync(dir, { recursive: true, force: true });
   };
 
@@ -184,7 +193,7 @@ test('Stage 23B: local-only zero-cloud-egress clamp blocks remote embedding & Dr
     fs.mkdirSync(wsPrivate, { recursive: true });
     const created = createWorkspaceVault({
       workspacePath: wsPrivate,
-      slug: 'private-fin',
+      slug: 'quant-fin',
       engineMode: 'local-only',
     });
 
@@ -246,7 +255,7 @@ test('Stage 23B: local-only zero-cloud-egress clamp blocks remote embedding & Dr
         content: 'Internal alpha drawdown stop-loss limit is 2.5% per trading day.',
         type: 'decision',
         domain: 'project',
-        project: 'private-fin',
+        project: 'quant-fin',
         tags: ['quant', 'risk'],
       });
 
@@ -268,7 +277,7 @@ test('Stage 23B: local-only zero-cloud-egress clamp blocks remote embedding & Dr
         conversationId: 'session-local-only',
       });
       assert.ok(pre.injectedText, 'Pre-Recall should inject matching local & global notes');
-      assert.ok(pre.injectedText.includes('[LOCAL:@private-fin]'), 'Should recall from local workspace vault');
+      assert.ok(pre.injectedText.includes('[LOCAL:@quant-fin]'), 'Should recall from local workspace vault');
       assert.ok(pre.injectedText.includes('[GLOBAL]'), 'Should recall from global vault');
       assert.equal(remoteRequests.length, 0, 'Zero remote HTTP calls permitted in local-only workspace');
 
@@ -315,7 +324,7 @@ test('Stage 23B: local-only zero-cloud-egress clamp blocks remote embedding & Dr
           apiKey: 'sk-local-mock',
         },
       });
-      const updated = updateWorkspaceVault('private-fin', { engineMode: 'inherit' });
+      const updated = updateWorkspaceVault('quant-fin', { engineMode: 'inherit' });
       const inheritedCfg = resolveWorkspaceVaultConfig(updated);
       assert.equal(inheritedCfg.embedding.enabled, true);
       const inheritSvc = new ObsidiaryService(inheritedCfg);
@@ -1079,6 +1088,478 @@ test('Stage 23G: Obsidian obsidian.json auto-registration on create, auto-unregi
       else process.env.OBSIDIARY_OBSIDIAN_CONFIG_PATH = prevObsCfg;
       if (prevObsRunning === undefined) delete process.env.OBSIDIARY_OBSIDIAN_RUNNING;
       else process.env.OBSIDIARY_OBSIDIAN_RUNNING = prevObsRunning;
+    }
+  });
+});
+
+test('Batch 1 Security (C5 & H2): fastBaseUrl clamping, doctor workspace clamping, nested path rejection, strictLock hiding/anti-spoofing, and Chinese boundary guard', async () => {
+  await withIsolatedConfig(async ({ dir, globalVaultPath }) => {
+    // 1. C5: local-only strips remote fastBaseUrl/fastApiKey/fastApiKeyEnv while preserving local baseUrl,
+    //    and runDoctorReport enforces workspace vault clamping for both @slug and bound vaultPath.
+    saveUserConfig({
+      vaultPath: globalVaultPath,
+      embedding: {
+        enabled: true,
+        provider: 'openai',
+        baseUrl: 'https://remote-embed.invalid/v1',
+        model: 'text-embedding-3-small',
+        apiKey: 'sk-remote-emb',
+      },
+      dream: {
+        enabled: true,
+        tier2HostDelegation: true,
+        llm: {
+          baseUrl: 'http://127.0.0.1:11434/v1',
+          model: 'qwen2.5:7b',
+          fastBaseUrl: 'https://remote-fast-llm.invalid/v1',
+          fastModel: 'gpt-4o-mini',
+          fastApiKey: 'sk-remote-fast',
+          fastApiKeyEnv: 'OBSIDIARY_TEST_REMOTE_FAST_KEY',
+        },
+      },
+    });
+
+    const wsC5 = path.join(dir, 'ws-c5-local');
+    fs.mkdirSync(wsC5, { recursive: true });
+    const c5Binding = createWorkspaceVault({
+      workspacePath: wsC5,
+      slug: 'c5-local',
+      engineMode: 'local-only',
+    }).binding;
+
+    const c5Cfg = resolveWorkspaceVaultConfig(c5Binding);
+    assert.equal(c5Cfg.dream.llm?.baseUrl, 'http://127.0.0.1:11434/v1');
+    assert.equal(c5Cfg.dream.llm?.fastBaseUrl, undefined, 'local-only must strip remote fastBaseUrl');
+    assert.equal(c5Cfg.dream.llm?.fastApiKey, undefined, 'local-only must strip remote fastApiKey');
+    assert.equal(c5Cfg.dream.llm?.fastApiKeyEnv, undefined, 'local-only must strip remote fastApiKeyEnv');
+    const c5Tier = resolveDreamTier(c5Cfg);
+    assert.equal(c5Tier.tier, 'tier1_openai_api');
+    if (c5Tier.tier === 'tier1_openai_api') {
+      assert.equal(c5Tier.fastTarget.baseUrl, 'http://127.0.0.1:11434/v1');
+      assert.equal(c5Tier.consolidationTarget.baseUrl, 'http://127.0.0.1:11434/v1');
+    }
+
+    const doctorBySlug = await runDoctorReport({ vaultOverride: '@c5-local' });
+    const doctorByPath = await runDoctorReport({ vaultOverride: c5Binding.vaultPath });
+    for (const doc of [doctorBySlug, doctorByPath]) {
+      assert.equal(doc.dreamTier.tier, 'tier1_openai_api');
+      if (doc.dreamTier.tier === 'tier1_openai_api') {
+        assert.equal(doc.dreamTier.fastTarget.baseUrl, 'http://127.0.0.1:11434/v1');
+      }
+      const embCheck = doc.checks.find((c) => c.id === 'embeddings');
+      assert.ok(embCheck?.detail.startsWith('Disabled'), 'Doctor on local-only vault must clamp remote embeddings');
+    }
+
+    // 2. H2: Bidirectional nested workspacePath and vaultPath rejection (including symlink/junction canonicalization)
+    const wsParent = path.join(dir, 'nest-parent');
+    const wsChild = path.join(wsParent, 'child-ws');
+    const wsGrandchild = path.join(wsChild, 'sub');
+    fs.mkdirSync(wsGrandchild, { recursive: true });
+    const vaultParent = path.join(dir, 'custom-vaults');
+    const vaultChild = path.join(vaultParent, 'child-vault');
+    fs.mkdirSync(vaultParent, { recursive: true });
+
+    const childCreated = createWorkspaceVault({
+      workspacePath: wsChild,
+      slug: 'nest-child',
+      vaultPath: vaultChild,
+    });
+    assert.equal(childCreated.created, true);
+
+    // Child workspace inside bound workspace -> rejected
+    assert.throws(
+      () => createWorkspaceVault({ workspacePath: wsGrandchild, slug: 'nest-grandchild' }),
+      /嵌套重叠/,
+    );
+    // Parent workspace enclosing bound workspace -> rejected
+    assert.throws(
+      () => createWorkspaceVault({ workspacePath: wsParent, slug: 'nest-parent' }),
+      /嵌套重叠/,
+    );
+
+    const wsOther = path.join(dir, 'ws-other-valid');
+    fs.mkdirSync(wsOther, { recursive: true });
+    // vaultPath inside globalVaultPath or enclosing globalVaultPath -> rejected
+    assert.throws(
+      () =>
+        createWorkspaceVault({
+          workspacePath: wsOther,
+          slug: 'bad-vault-in-global',
+          vaultPath: path.join(globalVaultPath, 'nested'),
+        }),
+      /全局公共 Vault/,
+    );
+    assert.throws(
+      () =>
+        createWorkspaceVault({
+          workspacePath: wsOther,
+          slug: 'bad-vault-enclosing-global',
+          vaultPath: dir,
+        }),
+      /全局公共 Vault/,
+    );
+    // vaultPath inside or enclosing existing workspace vault -> rejected
+    assert.throws(
+      () =>
+        createWorkspaceVault({
+          workspacePath: wsOther,
+          slug: 'bad-vault-in-ws',
+          vaultPath: path.join(vaultChild, 'sub-vault'),
+        }),
+      /冲突或嵌套重叠|相同或存在嵌套重叠/,
+    );
+    assert.throws(
+      () =>
+        createWorkspaceVault({
+          workspacePath: wsOther,
+          slug: 'bad-vault-enclosing-ws',
+          vaultPath: vaultParent,
+        }),
+      /冲突或嵌套重叠|相同或存在嵌套重叠/,
+    );
+
+    // Symlink / Windows junction canonicalization prevents escaping nesting guard
+    const wsAliasLink = path.join(dir, 'ws-child-link');
+    fs.symlinkSync(wsChild, wsAliasLink, process.platform === 'win32' ? 'junction' : 'dir');
+    const dupViaLink = createWorkspaceVault({ workspacePath: wsAliasLink });
+    assert.equal(dupViaLink.alreadyExists, true);
+    assert.equal(dupViaLink.binding.slug, 'nest-child');
+    assert.throws(
+      () => createWorkspaceVault({ workspacePath: path.join(wsAliasLink, 'sub'), slug: 'via-link-sub' }),
+      /嵌套重叠/,
+    );
+
+    // 3. H2: strictLock anti-spoofing, workspacePaths non-unlock, error message redaction, and process.cwd() write consistency
+    const wsLocked = path.join(dir, 'ws-strict-locked');
+    fs.mkdirSync(wsLocked, { recursive: true });
+    const lockedBinding = createWorkspaceVault({
+      workspacePath: wsLocked,
+      slug: 'strict-vault',
+      strictLock: true,
+    }).binding;
+
+    const globalSvc = new ObsidiaryService(
+      resolveConfig({ vaultPath: globalVaultPath, gitAutoSnapshot: false, syncDshAgentsMd: false }),
+      undefined,
+      { asyncGit: false, asyncEmbeddings: false },
+    );
+    const router = new WorkspaceVaultRouter(globalSvc);
+
+    try {
+      // Note metadata `workspacePaths` MUST NOT unlock a strictLock vault
+      assert.throws(
+        () =>
+          router.resolveAccess({
+            vault: 'strict-vault',
+            cwd: wsOther,
+            workspacePaths: [wsLocked],
+            crossWorkspace: true,
+            operation: 'read',
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof WorkspaceVaultAccessError);
+          assert.equal(err.code, 'STRICT_LOCK_FORBIDDEN');
+          assert.equal(
+            err.message.includes(lockedBinding.workspacePath),
+            false,
+            'STRICT_LOCK_FORBIDDEN must not leak target workspacePath',
+          );
+          return true;
+        },
+      );
+      assert.throws(
+        () =>
+          router.resolveAccess({
+            vault: 'strict-vault',
+            workspacePaths: [wsLocked],
+            operation: 'read',
+          }),
+        (err: unknown) =>
+          err instanceof WorkspaceVaultAccessError && err.code === 'STRICT_LOCK_FORBIDDEN',
+      );
+
+      // Server running inside another bound workspace (`wsC5`):
+      // (a) Omitting cwd + vault on write triggers VAULT_REQUIRED_IN_WORKSPACE consistently with reads
+      // (b) Forged caller `cwd: wsLocked` cannot spoof into strictLock `strict-vault`
+      const prevCwd = process.cwd();
+      process.chdir(wsC5);
+      try {
+        assert.throws(
+          () => router.resolveAccess({ operation: 'write' }),
+          (err: unknown) =>
+            err instanceof WorkspaceVaultAccessError && err.code === 'VAULT_REQUIRED_IN_WORKSPACE',
+        );
+        assert.throws(
+          () => router.resolveAccess({ vault: 'strict-vault', cwd: wsLocked, operation: 'read' }),
+          (err: unknown) =>
+            err instanceof WorkspaceVaultAccessError && err.code === 'STRICT_LOCK_FORBIDDEN',
+        );
+      } finally {
+        process.chdir(prevCwd);
+      }
+
+      // 4. H2: Chinese punctuation & why/howToApply in assertWriteBoundary
+      for (const sample of [
+        `项目代码位于${wsChild}，禁止写入全局库。`,
+        `说明（${wsChild}）补充`,
+        `归属【${wsChild}】配置`,
+        `目录：${wsChild}；请核对！`,
+      ]) {
+        assert.throws(
+          () =>
+            assertWriteBoundary({
+              targetVaultSlug: 'global',
+              title: 'Boundary Check',
+              content: sample,
+            }),
+          (err: unknown) =>
+            err instanceof WorkspaceVaultAccessError && err.code === 'CROSS_BOUNDARY_WRITE_BLOCKED',
+          `Expected Chinese boundary punctuation to catch: ${sample}`,
+        );
+      }
+      assert.throws(
+        () =>
+          assertWriteBoundary({
+            targetVaultSlug: 'global',
+            title: 'Feedback Rule',
+            why: `只针对${wsChild}。`,
+          }),
+        (err: unknown) =>
+          err instanceof WorkspaceVaultAccessError && err.code === 'CROSS_BOUNDARY_WRITE_BLOCKED',
+      );
+      assert.throws(
+        () =>
+          assertWriteBoundary({
+            targetVaultSlug: 'global',
+            title: 'Feedback Rule',
+            howToApply: `在${wsChild}、子模块生效`,
+          }),
+        (err: unknown) =>
+          err instanceof WorkspaceVaultAccessError && err.code === 'CROSS_BOUNDARY_WRITE_BLOCKED',
+      );
+      // Sibling folder prefix must NOT false-positive
+      assert.doesNotThrow(() =>
+        assertWriteBoundary({
+          targetVaultSlug: 'global',
+          title: 'Sibling Path',
+          content: `参考目录 ${wsChild}-other 公开样例`,
+        }),
+      );
+
+      // 5. H2: MCP memory_vault_list hides strictLock vaults from other workspaces and shows them inside their workspace;
+      //    memory_save (why/how_to_apply) and memory_merge enforce assertWriteBoundary.
+      const mcpServer = createObsidiaryMcpServer(globalSvc, { router });
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      const mcpClient = new Client({ name: 'obsidiary-h2-test', version: '1.0.0' });
+      await Promise.all([mcpServer.connect(serverTransport), mcpClient.connect(clientTransport)]);
+      try {
+        const listDefault = parseToolJson(
+          await mcpClient.callTool({ name: 'memory_vault_list', arguments: {} }),
+        ) as { workspaceVaults: { slug: string }[] };
+        assert.equal(
+          listDefault.workspaceVaults.some((v) => v.slug === 'strict-vault'),
+          false,
+          'strictLock vault must be hidden from memory_vault_list outside its workspace',
+        );
+        assert.ok(listDefault.workspaceVaults.some((v) => v.slug === 'c5-local'));
+
+        const listFromOther = parseToolJson(
+          await mcpClient.callTool({ name: 'memory_vault_list', arguments: { cwd: wsC5 } }),
+        ) as { workspaceVaults: { slug: string }[] };
+        assert.equal(
+          listFromOther.workspaceVaults.some((v) => v.slug === 'strict-vault'),
+          false,
+        );
+
+        const listFromLocked = parseToolJson(
+          await mcpClient.callTool({ name: 'memory_vault_list', arguments: { cwd: wsLocked } }),
+        ) as { workspaceVaults: { slug: string }[] };
+        assert.equal(
+          listFromLocked.workspaceVaults.some((v) => v.slug === 'strict-vault'),
+          true,
+          'strictLock vault should be visible when memory_vault_list is called from inside its bound workspace',
+        );
+
+        // memory_save checks why & how_to_apply against workspace boundary
+        const badWhySave = (await mcpClient.callTool({
+          name: 'memory_save',
+          arguments: {
+            title: 'Leaked Why Rule',
+            content: 'General tip',
+            why: `规则来自${wsChild}，仅供内部使用`,
+            type: 'feedback',
+            domain: 'tech',
+            vault: 'global',
+          },
+        })) as { isError?: boolean; content: { text: string }[] };
+        assert.equal(badWhySave.isError, true);
+        assert.ok(badWhySave.content[0]!.text.includes('CROSS_BOUNDARY_WRITE_BLOCKED'));
+
+        // memory_merge enforces assertWriteBoundary on summary & add_observations
+        const wNote = parseToolJson(
+          await mcpClient.callTool({
+            name: 'memory_save',
+            arguments: {
+              title: 'Merge Winner Public',
+              content: 'Public winner content',
+              type: 'fact',
+              domain: 'tech',
+              vault: 'global',
+            },
+          }),
+        );
+        const lNote = parseToolJson(
+          await mcpClient.callTool({
+            name: 'memory_save',
+            arguments: {
+              title: 'Merge Loser Public',
+              content: 'Public loser content',
+              type: 'fact',
+              domain: 'tech',
+              vault: 'global',
+            },
+          }),
+        );
+        const badMerge = (await mcpClient.callTool({
+          name: 'memory_merge',
+          arguments: {
+            winner: wNote.id as string,
+            loser: lNote.id as string,
+            vault: 'global',
+            summary: `合并自（${wsChild}）的私密说明`,
+          },
+        })) as { isError?: boolean; content: { text: string }[] };
+        assert.equal(badMerge.isError, true);
+        assert.ok(badMerge.content[0]!.text.includes('CROSS_BOUNDARY_WRITE_BLOCKED'));
+      } finally {
+        await mcpClient.close();
+        await mcpServer.close();
+      }
+    } finally {
+      router.close(true);
+    }
+  });
+});
+
+test('Batch 2 Security (H7, H14, H21): workspace DB isolation from global env overrides, corrupt config.json protection, and dotfile/reserved filename safety', async () => {
+  await withIsolatedConfig(({ dir, configPath, globalVaultPath }) => {
+    // 1. H7: Global OBSIDIARY_INDEX_PATH and OBSIDIARY_HISTORY_PATH MUST NEVER leak into Workspace Vault configs
+    const wsH7 = path.join(dir, 'ws-h7-isolation');
+    fs.mkdirSync(wsH7, { recursive: true });
+    const h7Binding = createWorkspaceVault({
+      workspacePath: wsH7,
+      slug: 'h7-iso',
+    }).binding;
+
+    const prevIndexEnv = process.env.OBSIDIARY_INDEX_PATH;
+    const prevHistoryEnv = process.env.OBSIDIARY_HISTORY_PATH;
+    const globalOverrideIndex = path.join(dir, 'global-override-index.sqlite');
+    const globalOverrideHistory = path.join(dir, 'global-override-history.sqlite');
+    process.env.OBSIDIARY_INDEX_PATH = globalOverrideIndex;
+    process.env.OBSIDIARY_HISTORY_PATH = globalOverrideHistory;
+    try {
+      const globalCfg = resolveConfig({ vaultPath: globalVaultPath });
+      assert.equal(path.resolve(globalCfg.indexPath), path.resolve(globalOverrideIndex));
+      assert.equal(path.resolve(globalCfg.history.historyPath), path.resolve(globalOverrideHistory));
+
+      const wsCfg = resolveWorkspaceVaultConfig(h7Binding, globalCfg);
+      const expectedWsIndex = path.resolve(h7Binding.vaultPath, '.obsidiary', 'index.sqlite');
+      const expectedWsHistory = path.resolve(h7Binding.vaultPath, '.obsidiary', 'history.sqlite');
+      assert.equal(
+        path.resolve(wsCfg.indexPath),
+        expectedWsIndex,
+        'Workspace vault indexPath must stay inside binding.vaultPath/.obsidiary/ even when OBSIDIARY_INDEX_PATH is set',
+      );
+      assert.equal(
+        path.resolve(wsCfg.history.historyPath),
+        expectedWsHistory,
+        'Workspace vault historyPath must stay inside binding.vaultPath/.obsidiary/ even when OBSIDIARY_HISTORY_PATH is set',
+      );
+      assert.notEqual(path.resolve(wsCfg.indexPath), path.resolve(globalCfg.indexPath));
+      assert.notEqual(path.resolve(wsCfg.history.historyPath), path.resolve(globalCfg.history.historyPath));
+
+      // Saving into workspace vault writes to workspace DB, never polluting global override DB
+      const wsSvc = new ObsidiaryService(wsCfg, undefined, { asyncGit: false, asyncEmbeddings: false });
+      try {
+        wsSvc.saveMemory({
+          title: 'Workspace H7 Note',
+          content: 'Must stay isolated inside h7-iso SQLite DB.',
+          type: 'decision',
+          domain: 'project',
+          project: 'h7-iso',
+        });
+        assert.equal(fs.existsSync(expectedWsIndex), true);
+        assert.equal(fs.existsSync(expectedWsHistory), true);
+      } finally {
+        wsSvc.close();
+      }
+    } finally {
+      if (prevIndexEnv === undefined) delete process.env.OBSIDIARY_INDEX_PATH;
+      else process.env.OBSIDIARY_INDEX_PATH = prevIndexEnv;
+      if (prevHistoryEnv === undefined) delete process.env.OBSIDIARY_HISTORY_PATH;
+      else process.env.OBSIDIARY_HISTORY_PATH = prevHistoryEnv;
+    }
+
+    // 2. H14: Corrupt non-empty config.json refuses silent overwrite in saveUserConfig while loadUserConfig stays non-throwing
+    const corruptRaw = '{ "vaultPath": "valid-before-truncation", broken json ';
+    fs.writeFileSync(configPath, corruptRaw, 'utf8');
+    assert.deepEqual(loadUserConfig(), {}, 'Read-only loadUserConfig must remain fail-safe on corrupt JSON');
+    assert.throws(
+      () => saveUserConfig({ gitAutoSnapshot: true }),
+      /corrupt config file/i,
+      'saveUserConfig must refuse to overwrite corrupt non-empty config.json',
+    );
+    assert.equal(
+      fs.readFileSync(configPath, 'utf8'),
+      corruptRaw,
+      'Corrupt config.json bytes must remain untouched so user can recover keys/bindings',
+    );
+
+    // Non-object JSON (e.g. array) is also rejected by saveUserConfig
+    fs.writeFileSync(configPath, '["unexpected-array"]', 'utf8');
+    assert.throws(() => saveUserConfig({ gitAutoSnapshot: false }), /corrupt config file/i);
+    assert.equal(fs.readFileSync(configPath, 'utf8'), '["unexpected-array"]');
+
+    // Whitespace-only empty config.json IS allowed to be initialized cleanly
+    fs.writeFileSync(configPath, '   \n  ', 'utf8');
+    saveUserConfig({ vaultPath: globalVaultPath, gitAutoSnapshot: false });
+    assert.equal(loadUserConfig().vaultPath, globalVaultPath);
+
+    // 3. H21: Leading-dot titles, Windows reserved stems with extensions, and reserved slugs
+    assert.equal(sanitizeNoteFilename('.env configuration'), 'env configuration');
+    assert.equal(sanitizeNoteFilename('...hidden.notes'), 'hidden.notes');
+    assert.equal(sanitizeNoteFilename('CON.txt'), 'note-CON.txt');
+    assert.equal(sanitizeNoteFilename('NUL.config'), 'note-NUL.config');
+    assert.equal(sanitizeNoteFilename('aux .env'), 'note-aux .env');
+    assert.equal(sanitizeNoteFilename('CON'), 'CON note');
+    assert.equal(slugify('con'), 'ws-con');
+    assert.equal(slugify('NUL'), 'ws-nul');
+    assert.equal(slugify('LPT1'), 'ws-lpt1');
+    assert.equal(slugify('COM9'), 'ws-com9');
+
+    // Saving a dotfile-titled note creates a visible non-dotfile Markdown note that stays indexed
+    const dotSvc = new ObsidiaryService(
+      resolveConfig({ vaultPath: globalVaultPath, gitAutoSnapshot: false, syncDshAgentsMd: false }),
+      undefined,
+      { asyncGit: false, asyncEmbeddings: false },
+    );
+    try {
+      const savedDot = dotSvc.saveMemory({
+        title: '.env configuration',
+        content: 'Store runtime secrets in local environment variables rather than committing .env.',
+        type: 'reference',
+        domain: 'tech',
+      });
+      assert.equal(
+        path.posix.basename(savedDot.relPath).startsWith('.'),
+        false,
+        `Saved filename must not start with a dot, got ${savedDot.relPath}`,
+      );
+      dotSvc.ensureSynced(true);
+      const readBack = dotSvc.readNotes([savedDot.id]);
+      assert.equal(readBack.found.length, 1, 'Dot-stripped note must remain visible after full reindex');
+    } finally {
+      dotSvc.close();
     }
   });
 });

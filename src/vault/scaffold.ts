@@ -130,7 +130,7 @@ export function scaffoldVault(config: ObsidiaryConfig, options?: { initGit?: boo
 
 - **零负担记录**：你既可以像普通笔记一样在这里随便写 Markdown（不需要懂 YAML 格式），也可以在日常对话中由已接入 Agent 主动顺手沉淀长期偏好、设备环境与关键决策，由系统自动归档、建 \`[[双链]]\` 并刷新热索引。
 - **可视化控制面板**：点击 [打开 Obsidiary 控制面板](http://127.0.0.1:4319)（需任意已接入客户端运行中，或在终端执行 \`obsidiary ui\` / 在客户端输入 \`/obsidiary\`）一站式查看健康体检、配置模型与 API Key、调试检索、管理多端接入和恢复历史快照。
-- **看知识图谱**：在 Obsidian 中按 \`Ctrl + G\` 打开关系图谱，已按 6 大领域预设配色（金=个人档案、绿=生活、蓝=学习、橙=工作、紫=技术、珊瑚=项目、青=核心实体）。
+- **看知识图谱**：在 Obsidian 中按 \`Ctrl + G\` 打开关系图谱，已按 8 大领域预设配色（金=个人档案、绿=生活、蓝=学习、橙=工作、紫=技术、珊瑚=项目、青=核心实体、灰=临时收件箱）。
 - **核心入口**：
   - [[10-Profile/about-me|个人档案]] — 你的个人背景与长期目标
   - [[10-Profile/preferences|通用偏好]] — 跨工具通用的沟通与工作偏好
@@ -271,7 +271,7 @@ verified_at: ${now}
     if (fs.existsSync(parentPkgPath)) {
       const parentPkg = JSON.parse(fs.readFileSync(parentPkgPath, 'utf8')) as { name?: unknown };
       if (parentPkg?.name === 'obsidiary' || parentPkg?.name === '@gunnn8/obsidiary') {
-        seedWorkspacePathsBlock = `workspace_paths:\n  - ${toForwardSlash(vaultParent)}\n`;
+        seedWorkspacePathsBlock = `workspace_paths:\n  - ${JSON.stringify(toForwardSlash(vaultParent))}\n`;
       }
     }
   } catch {
@@ -441,6 +441,7 @@ export function scaffoldWorkspaceVault(
   const createdDirs: string[] = [];
   const createdFiles: string[] = [];
 
+  const safeSlug = binding.slug.replace(/[^a-zA-Z0-9_-]/g, '-').replace(/^-+|-+$/g, '') || 'workspace';
   const workspaceDirs = [
     '.obsidian',
     '.obsidiary',
@@ -448,7 +449,7 @@ export function scaffoldWorkspaceVault(
     '00-Inbox/daily',
     '20-Domains/tech',
     '20-Domains/work',
-    `30-Projects/${binding.slug}`,
+    `30-Projects/${safeSlug}`,
     '40-Entities',
     '90-Archive',
   ];

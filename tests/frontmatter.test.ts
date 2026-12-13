@@ -8,6 +8,7 @@ import {
   mergeSummaryOnAppend,
   parseMemoryMarkdown,
   parseWikilink,
+  patchMarkdownObservations,
   serializeMemoryMarkdown,
   syncRelationsSection,
 } from '../src/vault/frontmatter.js';
@@ -203,4 +204,240 @@ test('Stage 22: extractInlineTags ignores PR numbers like #1713/ and mergeSummar
     ellipsisMatches.length <= 1,
     `Repeated appends must not accumulate multiple "..." stubs: ${second}`,
   );
+});
+
+test('Security C1: frontmatter privacy enforcement across #private tags, private paths, UTF-8 BOM, mixed case, and malformed YAML', () => {
+  const stat = { mtimeMs: Date.parse('2026-12-10T12:00:00Z'), size: 128 };
+
+  // 1. Valid YAML frontmatter claiming shared + body #private tag MUST become private
+  const fmPlusBodyTag = [
+    '---',
+    'title: Health Notes',
+    'visibility: shared',
+    '---',
+    '# Health Notes',
+    '',
+    'Sensitive bloodwork details #private',
+  ].join('\n');
+  const parsedBodyTag = parseMemoryMarkdown(fmPlusBodyTag, '20-Domains/life/health.md', 'D:/tmp/health.md', stat);
+  assert.equal(parsedBodyTag.hasFrontmatter, true);
+  assert.equal(parsedBodyTag.meta.visibility, 'private');
+
+  // 2. Valid YAML frontmatter claiming shared + tags: [private] MUST become private
+  const fmPlusYamlTag = [
+    '---',
+    'title: Tax IDs',
+    'visibility: shared',
+    'tags: [finance, private]',
+    '---',
+    '# Tax IDs',
+    '',
+    'Private numbers.',
+  ].join('\n');
+  const parsedYamlTag = parseMemoryMarkdown(fmPlusYamlTag, '20-Domains/life/tax.md', 'D:/tmp/tax.md', stat);
+  assert.equal(parsedYamlTag.hasFrontmatter, true);
+  assert.equal(parsedYamlTag.meta.visibility, 'private');
+
+  // 3. Valid YAML frontmatter claiming shared inside a private/ path MUST become private
+  const fmInPrivatePath = [
+    '---',
+    'title: Vault Backup',
+    'visibility: shared',
+    '---',
+    '# Vault Backup',
+  ].join('\n');
+  const parsedPrivatePath = parseMemoryMarkdown(
+    fmInPrivatePath,
+    '20-Domains/private/backup.md',
+    'D:/tmp/20-Domains/private/backup.md',
+    stat,
+  );
+  assert.equal(parsedPrivatePath.hasFrontmatter, true);
+  assert.equal(parsedPrivatePath.meta.visibility, 'private');
+
+  // 4. UTF-8 BOM before YAML frontmatter is stripped cleanly
+  const bomNote = '\uFEFF---\ntitle: BOM Private Note\nvisibility: private\n---\n# BOM Private Note\n\nSecret.';
+  const parsedBom = parseMemoryMarkdown(bomNote, '20-Domains/life/bom.md', 'D:/tmp/bom.md', stat);
+  assert.equal(parsedBom.hasFrontmatter, true);
+  assert.equal(parsedBom.meta.title, 'BOM Private Note');
+  assert.equal(parsedBom.meta.visibility, 'private');
+  assert.ok(!parsedBom.body.startsWith('---'));
+
+  // 5. Mixed-case visibility & status are normalized rather than silently downgraded
+  const mixedCase = [
+    '---',
+    'title: Mixed Case Meta',
+    'visibility: "  Private "',
+    'status: " Archived "',
+    '---',
+    'Body text.',
+  ].join('\n');
+  const parsedMixed = parseMemoryMarkdown(mixedCase, '20-Domains/life/mixed.md', 'D:/tmp/mixed.md', stat);
+  assert.equal(parsedMixed.meta.visibility, 'private');
+  assert.equal(parsedMixed.meta.status, 'archived');
+
+  // 6. Malformed YAML frontmatter with visibility: private fails closed
+  const malformedVis = [
+    '---',
+    'title: Broken YAML',
+    'visibility: private',
+    'tags: [unclosed',
+    '---',
+    'Top secret content.',
+  ].join('\n');
+  const parsedMalformedVis = parseMemoryMarkdown(
+    malformedVis,
+    '20-Domains/life/broken-vis.md',
+    'D:/tmp/broken-vis.md',
+    stat,
+  );
+  assert.equal(parsedMalformedVis.hasFrontmatter, false);
+  assert.equal(parsedMalformedVis.meta.visibility, 'private');
+
+  // 7. Malformed YAML frontmatter with private tag fails closed
+  const malformedTag = [
+    '---',
+    'title: Broken Tag YAML',
+    'tags: [work, private]',
+    'broken: : [unclosed',
+    '---',
+    'Top secret tag content.',
+  ].join('\n');
+  const parsedMalformedTag = parseMemoryMarkdown(
+    malformedTag,
+    '20-Domains/life/broken-tag.md',
+    'D:/tmp/broken-tag.md',
+    stat,
+  );
+  assert.equal(parsedMalformedTag.hasFrontmatter, false);
+  assert.equal(parsedMalformedTag.meta.visibility, 'private');
+});
+
+test('Security H4: frontmatter rejects HTML/XSS payloads in created/updated timestamps and falls back to ISO mtime', () => {
+  const mtimeMs = Date.parse('2026-12-10T08:30:00Z');
+  const raw = [
+    '---',
+    'title: Timestamp Sanitization',
+    'created: "<img src=x onerror=alert(1)>"',
+    'updated: "2026-12-10<script>alert(1)</script>"',
+    'verified_at: "javascript:alert(1)"',
+    '---',
+    '# Timestamp Sanitization',
+  ].join('\n');
+  const parsed = parseMemoryMarkdown(raw, '20-Domains/tech/ts.md', 'D:/tmp/ts.md', {
+    mtimeMs,
+    birthtimeMs: mtimeMs,
+    size: Buffer.byteLength(raw),
+  });
+  assert.ok(!parsed.meta.created.includes('<'), `Unexpected created timestamp: ${parsed.meta.created}`);
+  assert.ok(!parsed.meta.updated.includes('<'), `Unexpected updated timestamp: ${parsed.meta.updated}`);
+  assert.ok(
+    !parsed.meta.verified_at?.includes('javascript:'),
+    `Unexpected verified_at timestamp: ${parsed.meta.verified_at}`,
+  );
+  assert.match(parsed.meta.created, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/);
+  assert.match(parsed.meta.updated, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/);
+
+  // Valid ISO date-only and timestamp-with-offset strings remain preserved
+  const validRaw = [
+    '---',
+    'title: Valid Timestamps',
+    'created: "2026-12-01"',
+    'updated: "2026-12-10T15:45:30+08:00"',
+    '---',
+    'Body.',
+  ].join('\n');
+  const parsedValid = parseMemoryMarkdown(validRaw, '20-Domains/tech/valid-ts.md', 'D:/tmp/valid-ts.md', {
+    mtimeMs,
+    size: Buffer.byteLength(validRaw),
+  });
+  assert.equal(parsedValid.meta.created, '2026-12-01');
+  assert.equal(parsedValid.meta.updated, '2026-12-10T15:45:30+08:00');
+});
+
+test('Batch 2 H25 helper: patchMarkdownObservations preserves literal $&/$$/$\' tokens and skips fenced code blocks', () => {
+  const body = [
+    '# Budget Notes',
+    '',
+    '## Observations',
+    '- [fact] Yesterday spent OLD_AMOUNT on coffee',
+    '- [fact] Old obsolete rule to drop',
+    '',
+    '```markdown',
+    '## Observations',
+    '- [fact] Old obsolete rule inside backtick code block must survive',
+    '- [fact] Yesterday inside backtick code block must survive',
+    '```',
+    '',
+    '~~~txt',
+    '- [fact] Old obsolete rule inside tilde code block must survive',
+    '~~~',
+    '',
+  ].join('\n');
+
+  const res = patchMarkdownObservations(body, {
+    replaceLines: [
+      { line: 4, oldText: 'OLD_AMOUNT', newText: '$& $$ $\' $100' },
+      { line: 10, oldText: 'Yesterday', newText: 'SHOULD_NOT_TOUCH_CODE_BLOCK' },
+    ],
+    removeObservationSubstrings: ['old obsolete rule'],
+    addObservations: [{ category: 'decision', text: 'Track actual receipt totals' }],
+  });
+
+  assert.equal(res.changed, true);
+  assert.ok(
+    res.body.includes("- [fact] Yesterday spent $& $$ $' $100 on coffee"),
+    `Replacement tokens must be literal, got:\n${res.body}`,
+  );
+  assert.equal(res.body.includes('- [fact] Old obsolete rule to drop'), false);
+  assert.ok(res.body.includes('- [fact] Old obsolete rule inside backtick code block must survive'));
+  assert.ok(res.body.includes('- [fact] Yesterday inside backtick code block must survive'));
+  assert.ok(res.body.includes('- [fact] Old obsolete rule inside tilde code block must survive'));
+  assert.equal(res.body.includes('SHOULD_NOT_TOUCH_CODE_BLOCK'), false);
+  assert.ok(res.body.includes('- [decision] Track actual receipt totals'));
+});
+
+test('Batch 3 (#2, #3, P3): empty frontmatter, string false pinned, numeric title, embed wikilink exclusion, and clearing relations', () => {
+  const stat = { mtimeMs: Date.parse('2026-12-10T12:00:00Z'), size: 256 };
+
+  // 1. Empty frontmatter `---\n---` must not swallow body until next horizontal rule
+  const emptyFm = [
+    '---',
+    '---',
+    '# Real Heading',
+    '',
+    'Keep this body paragraph.',
+    '',
+    '---',
+    'After divider.',
+  ].join('\n');
+  const parsedEmpty = parseMemoryMarkdown(emptyFm, '20-Domains/tech/empty-fm.md', 'D:/tmp/empty-fm.md', stat);
+  assert.equal(parsedEmpty.hasFrontmatter, true);
+  assert.ok(parsedEmpty.body.includes('Keep this body paragraph.'));
+  assert.ok(parsedEmpty.body.includes('After divider.'));
+
+  // 2. pinned: "false" parses false, numeric title parses string, and ![[embed.png]] is excluded from wikilinks
+  const tricky = [
+    '---',
+    'title: 42',
+    'pinned: "false"',
+    '---',
+    '# 42',
+    '',
+    'Diagram ![[architecture-diagram.png]] and real link [[Core Engine]].',
+  ].join('\n');
+  const parsedTricky = parseMemoryMarkdown(tricky, '20-Domains/tech/42.md', 'D:/tmp/42.md', stat);
+  assert.equal(parsedTricky.meta.title, '42');
+  assert.equal(parsedTricky.meta.pinned, false);
+  assert.equal(parsedTricky.wikilinks.includes('architecture-diagram.png'), false);
+  assert.ok(parsedTricky.wikilinks.includes('Core Engine'));
+
+  // 3. Clearing meta.relations to [] strips stale ## 关联知识 section on serialize
+  const withRelBody = '# Note\n\nBody text.\n\n## 关联知识\n- related [[Old Link]]\n';
+  const serializedCleared = serializeMemoryMarkdown(
+    { ...parsedTricky.meta, relations: [] },
+    withRelBody,
+  );
+  assert.equal(serializedCleared.includes('## 关联知识'), false);
+  assert.equal(serializedCleared.includes('Old Link'), false);
 });

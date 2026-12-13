@@ -65,6 +65,19 @@ export function listVaultMarkdownFiles(vaultPath: string): VaultFileEntry[] {
   return entries;
 }
 
+function isOutsideRoot(rootDir: string, candidate: string, allowRoot: boolean): boolean {
+  const relCheck =
+    process.platform === 'win32'
+      ? path.relative(rootDir.toLowerCase(), candidate.toLowerCase())
+      : path.relative(rootDir, candidate);
+  return (
+    (!allowRoot && relCheck === '') ||
+    relCheck === '..' ||
+    relCheck.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(relCheck)
+  );
+}
+
 export function assertPathInsideVault(
   vaultPath: string,
   relPath: string,
@@ -78,21 +91,57 @@ export function assertPathInsideVault(
   const resolvedRoot = path.resolve(vaultPath);
   const resolvedTarget = path.resolve(resolvedRoot, cleaned);
 
-  const relCheck =
-    process.platform === 'win32'
-      ? path.relative(resolvedRoot.toLowerCase(), resolvedTarget.toLowerCase())
-      : path.relative(resolvedRoot, resolvedTarget);
-
-  if (
-    (!options?.allowRoot && relCheck === '') ||
-    relCheck === '..' ||
-    relCheck.startsWith(`..${path.sep}`) ||
-    path.isAbsolute(relCheck)
-  ) {
+  if (isOutsideRoot(resolvedRoot, resolvedTarget, Boolean(options?.allowRoot))) {
     throw new Error(`Refusing to ${action} outside vault: ${relPath}`);
   }
 
   const normalizedRel = toForwardSlash(path.relative(resolvedRoot, resolvedTarget));
+
+  // Real filesystem containment check: block symlinks/junctions inside the vault
+  // and verify the nearest existing ancestor resolves inside the real vault root.
+  let realVault = resolvedRoot;
+  let vaultExists = false;
+  if (fs.existsSync(resolvedRoot)) {
+    realVault = fs.realpathSync(resolvedRoot);
+    vaultExists = true;
+  }
+
+  if (vaultExists && normalizedRel) {
+    const segments = normalizedRel.split('/').filter(Boolean);
+    let current = realVault;
+    let nearestExisting = realVault;
+
+    for (const seg of segments) {
+      const next = path.join(current, seg);
+      let lstat: fs.Stats;
+      try {
+        lstat = fs.lstatSync(next);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | undefined)?.code;
+        if (code === 'ENOENT' || code === 'ENOTDIR') {
+          break;
+        }
+        throw new Error(`Refusing to ${action} unreadable vault path: ${relPath}`);
+      }
+      if (lstat.isSymbolicLink()) {
+        throw new Error(
+          `Refusing to ${action} via symlink/junction (potential escape outside vault): ${relPath}`,
+        );
+      }
+      nearestExisting = next;
+      current = next;
+    }
+
+    if (nearestExisting !== realVault) {
+      const realAncestor = fs.realpathSync(nearestExisting);
+      if (isOutsideRoot(realVault, realAncestor, Boolean(options?.allowRoot))) {
+        throw new Error(
+          `Refusing to ${action} outside vault via symlink/junction realpath escape: ${relPath}`,
+        );
+      }
+    }
+  }
+
   return { normalizedRel, absPath: resolvedTarget };
 }
 
@@ -100,6 +149,7 @@ export function readParsedNote(vaultPath: string, relPath: string): ParsedMemory
   const { normalizedRel, absPath } = assertPathInsideVault(vaultPath, relPath, { action: 'read' });
   if (!fs.existsSync(absPath)) return null;
   const stat = fs.statSync(absPath);
+  if (!stat.isFile()) return null;
   const raw = fs.readFileSync(absPath, 'utf8');
   return parseMemoryMarkdown(raw, normalizedRel, absPath, {
     mtimeMs: stat.mtimeMs,
@@ -163,14 +213,14 @@ export function writeNoteAtomic(
   const { normalizedRel, absPath } = assertPathInsideVault(config.vaultPath, relPath, { action: 'write' });
   const serialized = serializeMemoryMarkdown(meta, body);
 
-  withVaultWriteLock(config.lockPath, () => {
+  const stat = withVaultWriteLock(config.lockPath, () => {
     atomicWriteFileSync(absPath, serialized, { tmpDir: config.tmpDir });
     if (!options?.skipLastWriteMark) {
       recordVaultWriteActivity(config.vaultPath);
     }
+    return fs.statSync(absPath);
   });
 
-  const stat = fs.statSync(absPath);
   return parseMemoryMarkdown(serialized, normalizedRel, absPath, {
     mtimeMs: stat.mtimeMs,
     size: stat.size,
@@ -212,15 +262,48 @@ export function moveNoteAtomic(
   const dst = resolveVaultFileSafe(config.vaultPath, toRelPath);
   const serialized = serializeMemoryMarkdown(meta, body);
 
-  withVaultWriteLock(config.lockPath, () => {
-    atomicWriteFileSync(dst.absPath, serialized, { tmpDir: config.tmpDir });
-    if (src.absPath.toLowerCase() !== dst.absPath.toLowerCase() && fs.existsSync(src.absPath)) {
-      fs.unlinkSync(src.absPath);
+  const isCaseInsensitiveFs = process.platform === 'win32' || process.platform === 'darwin';
+  const isCaseOnlyRename =
+    isCaseInsensitiveFs &&
+    src.absPath !== dst.absPath &&
+    src.absPath.toLowerCase() === dst.absPath.toLowerCase();
+
+  const stat = withVaultWriteLock(config.lockPath, () => {
+    if (isCaseOnlyRename && fs.existsSync(src.absPath)) {
+      // Two-step rename via a unique temp filename in the same directory so NTFS/APFS updates disk casing
+      const pivotPath = path.join(
+        path.dirname(dst.absPath),
+        `.${path.basename(dst.absPath)}.case-rename-${process.pid}-${crypto.randomBytes(4).toString('hex')}`,
+      );
+      fs.renameSync(src.absPath, pivotPath);
+      try {
+        atomicWriteFileSync(dst.absPath, serialized, { tmpDir: config.tmpDir });
+      } catch (err) {
+        try {
+          fs.renameSync(pivotPath, src.absPath);
+        } catch {
+          // ignore rollback failure
+        }
+        throw err;
+      }
+      try {
+        fs.unlinkSync(pivotPath);
+      } catch {
+        // ignore cleanup error
+      }
+    } else {
+      atomicWriteFileSync(dst.absPath, serialized, { tmpDir: config.tmpDir });
+      const shouldUnlinkSrc = isCaseInsensitiveFs
+        ? src.absPath.toLowerCase() !== dst.absPath.toLowerCase()
+        : src.absPath !== dst.absPath;
+      if (shouldUnlinkSrc && fs.existsSync(src.absPath)) {
+        fs.unlinkSync(src.absPath);
+      }
     }
     recordVaultWriteActivity(config.vaultPath);
+    return fs.statSync(dst.absPath);
   });
 
-  const stat = fs.statSync(dst.absPath);
   return parseMemoryMarkdown(serialized, dst.normalizedRel, dst.absPath, {
     mtimeMs: stat.mtimeMs,
     size: stat.size,
@@ -230,11 +313,37 @@ export function moveNoteAtomic(
 
 const execFileAsync = promisify(execFile);
 
+/**
+ * Ensures `.obsidiary/` is excluded via local `.git/info/exclude` so legacy vaults
+ * without `.gitignore` never stage derived SQLite/lock/tmp files, without causing
+ * `git add -- :!.obsidiary` errors when `.gitignore` already ignores `.obsidiary/`.
+ */
+function ensureGitExcludesObsidiary(vaultPath: string): void {
+  try {
+    const infoDir = path.join(vaultPath, '.git', 'info');
+    const excludePath = path.join(infoDir, 'exclude');
+    let existing = '';
+    if (fs.existsSync(excludePath)) {
+      existing = fs.readFileSync(excludePath, 'utf8');
+      if (/^\s*\.obsidiary\/?\s*$/m.test(existing)) {
+        return;
+      }
+    } else {
+      fs.mkdirSync(infoDir, { recursive: true });
+    }
+    const prefix = existing.length > 0 && !existing.endsWith('\n') ? '\n' : '';
+    fs.appendFileSync(excludePath, `${prefix}.obsidiary/\n`, 'utf8');
+  } catch {
+    // Non-fatal: .gitignore still covers standard vaults
+  }
+}
+
 export async function tryGitSnapshotAsync(config: ObsidiaryConfig, message: string): Promise<string | undefined> {
   if (!config.gitAutoSnapshot) return undefined;
   const gitDir = path.join(config.vaultPath, '.git');
   if (!fs.existsSync(gitDir)) return undefined;
   try {
+    ensureGitExcludesObsidiary(config.vaultPath);
     const { stdout: statusOut } = await execFileAsync('git', ['status', '--porcelain'], {
       cwd: config.vaultPath,
       encoding: 'utf8',
@@ -270,6 +379,7 @@ export class GitSnapshotQueue {
   private timer: NodeJS.Timeout | undefined;
   private pendingMessages: string[] = [];
   private inFlight: Promise<string | undefined> = Promise.resolve(undefined);
+  private asyncActive = false;
 
   constructor(config: ObsidiaryConfig) {
     this.config = config;
@@ -303,7 +413,14 @@ export class GitSnapshotQueue {
     const msg = this.buildCoalescedMessage();
     this.inFlight = this.inFlight
       .catch(() => undefined)
-      .then(() => tryGitSnapshotAsync(this.config, msg));
+      .then(async () => {
+        this.asyncActive = true;
+        try {
+          return await tryGitSnapshotAsync(this.config, msg);
+        } finally {
+          this.asyncActive = false;
+        }
+      });
     return this.inFlight;
   }
 
@@ -321,6 +438,11 @@ export class GitSnapshotQueue {
       this.timer = undefined;
     }
     if (this.pendingMessages.length === 0) return undefined;
+    // Avoid racing an in-flight async git commit on .git/index.lock
+    if (this.asyncActive) {
+      void this.drainAsync();
+      return undefined;
+    }
     return tryGitSnapshot(this.config, this.buildCoalescedMessage());
   }
 }
@@ -330,6 +452,7 @@ export function tryGitSnapshot(config: ObsidiaryConfig, message: string): string
   const gitDir = path.join(config.vaultPath, '.git');
   if (!fs.existsSync(gitDir)) return undefined;
   try {
+    ensureGitExcludesObsidiary(config.vaultPath);
     const status = execFileSync('git', ['status', '--porcelain'], {
       cwd: config.vaultPath,
       encoding: 'utf8',

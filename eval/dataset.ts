@@ -29,6 +29,7 @@ export interface EvalRecallCase {
   asOf?: string;
   expectedKeys: string[];
   forbiddenKeys?: string[];
+  isolationScope?: 'recall' | 'pre_recall';
   expectSnippetContains?: string;
 }
 
@@ -686,6 +687,7 @@ export const EVAL_OFFLINE_CASES: EvalRecallCase[] = [
     query: '量子纠缠模拟器编译报错 QX9912',
     expectedKeys: [],
     forbiddenKeys: ['ephemeral-daily'], // Checked specifically against PreInvocation gate
+    isolationScope: 'pre_recall',
   },
 ];
 

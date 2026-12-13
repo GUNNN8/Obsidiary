@@ -11,14 +11,31 @@ export class ObsidiaryDatabase {
   constructor(dbPath: string) {
     this.dbPath = dbPath;
     if (dbPath !== ':memory:') {
-      fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+      const dir = path.dirname(dbPath);
+      fs.mkdirSync(dir, { recursive: true });
+      if (process.platform !== 'win32' && path.basename(dir) === '.obsidiary') {
+        try {
+          fs.chmodSync(dir, 0o700);
+        } catch {
+          // Ignore chmod errors on restricted or virtual filesystems
+        }
+      }
     }
     this.db = new DatabaseSync(dbPath);
-    this.db.exec('PRAGMA journal_mode = WAL;');
-    this.db.exec('PRAGMA synchronous = NORMAL;');
-    this.db.exec('PRAGMA busy_timeout = 5000;');
-    this.db.exec('PRAGMA foreign_keys = OFF;');
-    this.ensureSchema();
+    try {
+      this.db.exec('PRAGMA busy_timeout = 5000;');
+      this.db.exec('PRAGMA journal_mode = WAL;');
+      this.db.exec('PRAGMA synchronous = NORMAL;');
+      this.db.exec('PRAGMA foreign_keys = OFF;');
+      this.ensureSchema();
+    } catch (err) {
+      try {
+        this.db.close();
+      } catch {
+        // Ignore close errors during constructor cleanup
+      }
+      throw err;
+    }
   }
 
   private ensureSchema(): void {
@@ -165,14 +182,18 @@ export class ObsidiaryDatabase {
         access_count = access_count + 1,
         last_accessed_at = excluded.last_accessed_at
     `);
-    this.db.exec('BEGIN');
+    this.db.exec('BEGIN IMMEDIATE');
     try {
       for (const id of noteIds) {
         stmt.run(id, isoTimestamp);
       }
       this.db.exec('COMMIT');
     } catch (err) {
-      this.db.exec('ROLLBACK');
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // ignore rollback error if SQLite already aborted the transaction
+      }
       throw err;
     }
   }

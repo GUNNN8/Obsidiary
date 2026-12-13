@@ -36,6 +36,13 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch(() => {
+main().catch((err) => {
+  const asJson = process.argv.includes('--json');
+  const msg = err instanceof Error ? err.message : String(err);
+  process.stderr.write(`[obsidiary-dream-worker] fatal: ${msg}\n`);
+  if (asJson) {
+    process.stdout.write(JSON.stringify({ ok: false, error: msg }, null, 2) + '\n');
+    process.exit(1);
+  }
   process.exit(0);
 });

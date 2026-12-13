@@ -11,8 +11,16 @@ const outFile = path.join(rootDir, 'dist', 'ui', 'dashboard.html');
 async function buildUi() {
   const cssPath = path.join(clientDir, 'styles.css');
   const entryPath = path.join(clientDir, 'app.ts');
+  const iconPath = path.join(rootDir, 'assets', 'icon-dark.svg');
 
   const css = fs.readFileSync(cssPath, 'utf8');
+  const iconSvg = fs
+    .readFileSync(iconPath, 'utf8')
+    .replace(/\r?\n/g, ' ')
+    .replace(/>\s+</g, '><')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  const faviconHref = `data:image/svg+xml,${encodeURIComponent(iconSvg)}`;
   const result = await esbuild.build({
     entryPoints: [entryPath],
     bundle: true,
@@ -38,27 +46,54 @@ async function buildUi() {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
+  <link rel="icon" type="image/svg+xml" href="${faviconHref}">
   <title>Obsidiary Control Plane</title>
   <script>
     try {
-      var saved = window.parent === window ? localStorage.getItem('obsidiary-color-scheme') : null;
+      globalThis.__zod_globalConfig = Object.assign(globalThis.__zod_globalConfig || {}, { jitless: true });
+    } catch (_) {}
+    try {
+      var canRestoreTheme = Boolean(document.querySelector('meta[name="obsidiary-csrf"]')) || window.parent === window;
+      var saved = canRestoreTheme ? localStorage.getItem('obsidiary-color-scheme') : null;
       if (saved === 'light' || saved === 'dark') {
         var meta = document.querySelector('meta[name="color-scheme"]');
         if (meta) meta.setAttribute('content', saved);
       }
+    } catch (_) {}
+    try {
+      var normLang = function (v) {
+        if (!v) return null;
+        var c = String(v).trim().toLowerCase().replace(/_/g, '-');
+        if (c === 'zh' || c === 'cn' || c.indexOf('zh-') === 0) return 'zh-CN';
+        if (c === 'en' || c.indexOf('en-') === 0) return 'en';
+        return null;
+      };
+      var langParam = normLang(new URLSearchParams(window.location.search).get('lang'));
+      var savedLang = null;
+      try { savedLang = normLang(localStorage.getItem('obsidiary-locale')); } catch (_) {}
+      var navLang = null;
+      var navList = Array.isArray(navigator.languages) ? navigator.languages.slice() : [];
+      if (typeof navigator.language === 'string' && navigator.language) navList.push(navigator.language);
+      for (var i = 0; i < navList.length; i++) {
+        navLang = normLang(navList[i]);
+        if (navLang) break;
+      }
+      var resolvedLang = langParam || savedLang || navLang || 'en';
+      document.documentElement.lang = resolvedLang;
+      document.title = resolvedLang === 'en' ? 'Obsidiary Control Plane' : 'Obsidiary 控制面板';
     } catch (_) {}
   </script>
   <style>${safeCss}</style>
 </head>
 <body>
   <div id="app" class="shell">
-    <div class="boot-state">正在连接 Obsidiary 本地记忆引擎...</div>
+    <div class="boot-state" id="boot-state">正在连接 Obsidiary 本地记忆引擎...</div>
   </div>
 
-  <div role="region" aria-label="通知" class="toast-region">
+  <div id="toast-region" role="region" aria-label="通知" class="toast-region">
     <div id="toast-box" class="toast-box" popover="manual">
       <span id="toast-text"></span>
-      <button type="button" class="btn btn-sm" popovertarget="toast-box" popovertargetaction="hide">关闭</button>
+      <button type="button" id="toast-close-btn" class="btn btn-sm" popovertarget="toast-box" popovertargetaction="hide">关闭</button>
     </div>
   </div>
 
@@ -82,7 +117,7 @@ async function buildUi() {
         <div id="preview-sub" class="row-meta mono"></div>
       </div>
       <form method="dialog">
-        <button type="submit" value="close" class="btn btn-sm">关闭</button>
+        <button type="submit" id="preview-close-btn" value="close" class="btn btn-sm">关闭</button>
       </form>
     </div>
     <div class="dialog-body">
@@ -94,10 +129,10 @@ async function buildUi() {
     <div class="dialog-head">
       <div>
         <h1 id="vault-mgr-title">工作区专属记忆库</h1>
-        <div class="row-meta">每个工作区至多绑定 1 个物理隔离库，默认存于工作区外部目录、跟随全局策略并自动注册 Obsidian 列表。</div>
+        <div id="vault-mgr-sub" class="row-meta">每个工作区至多绑定 1 个物理隔离库，默认存于工作区外部目录、跟随全局策略并自动注册 Obsidian 列表。</div>
       </div>
       <form method="dialog">
-        <button type="submit" value="close" class="btn btn-sm">关闭</button>
+        <button type="submit" id="vault-mgr-close-btn" value="close" class="btn btn-sm">关闭</button>
       </form>
     </div>
     <div class="dialog-body" id="vault-mgr-body"></div>

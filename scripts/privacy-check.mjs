@@ -11,7 +11,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const rootDir = path.resolve(__dirname, '..');
+const defaultRootDir = path.resolve(__dirname, '..');
 
 const SKIP_FILES = new Set([
   'pnpm-lock.yaml',
@@ -32,7 +32,7 @@ const SKIP_DIRS = new Set([
 const BINARY_EXTS = new Set([
   '.png', '.jpg', '.jpeg', '.gif', '.ico', '.webp', '.bmp',
   '.woff', '.woff2', '.ttf', '.eot',
-  '.sqlite', '.db', '.zip', '.tgz', '.tar', '.gz', '.pdf',
+  '.zip', '.tgz', '.tar', '.gz', '.pdf',
   '.exe', '.dll', '.so', '.dylib', '.node',
 ]);
 
@@ -94,6 +94,26 @@ const ALLOWED_DRIVE_PATH_PREFIXES = [
   'e:/temp',
   'e:/test',
 ];
+
+const ALLOWED_WSL_C_PREFIXES = [
+  'c:/windows',
+  'c:/program files',
+  'c:/program files (x86)',
+  'c:/apps',
+  'c:/projects',
+  'c:/work',
+  'c:/workspace',
+  'c:/demo',
+  'c:/temp',
+  'c:/tmp',
+  'c:/test',
+  'c:/example',
+  'c:/dev',
+  'c:/code',
+  'c:/repo',
+];
+
+const USER_CHAR = String.raw`[^\s/\\"'` + '`' + String.raw`()[\]{}<>,;:|?*~（）【】「」《》、：，；]`;
 
 const ALLOWED_SK_PREFIXES = [
   'sk-test-',
@@ -161,7 +181,7 @@ function escapeRegex(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function loadLocalBlocklist() {
+function loadLocalBlocklist(rootDir) {
   const overridePath = process.env.OBSIDIARY_PRIVACY_BLOCKLIST?.trim();
   const blocklistPath = overridePath
     ? path.resolve(overridePath)
@@ -179,7 +199,10 @@ function loadLocalBlocklist() {
       if (!pattern) continue;
       rules.push({ label: trimmed, regex: new RegExp(pattern, 'gi') });
     } else if (/^[A-Za-z0-9._-]+$/.test(trimmed)) {
-      rules.push({ label: trimmed, regex: new RegExp(`\\b${escapeRegex(trimmed)}\\b`, 'gi') });
+      const escaped = escapeRegex(trimmed);
+      const prefix = /^[A-Za-z0-9]/.test(trimmed) ? '(?<![A-Za-z0-9])' : '';
+      const suffix = /[A-Za-z0-9]$/.test(trimmed) ? '(?![A-Za-z0-9])' : '';
+      rules.push({ label: trimmed, regex: new RegExp(`${prefix}${escaped}${suffix}`, 'gi') });
     } else {
       rules.push({ label: trimmed, regex: new RegExp(escapeRegex(trimmed), 'gi') });
     }
@@ -187,7 +210,27 @@ function loadLocalBlocklist() {
   return rules;
 }
 
-function collectStagedFiles() {
+function getBannedPathReason(rel) {
+  const normalized = rel.replace(/\\/g, '/').replace(/^\.\//, '');
+  if (/(?:^|\/)\.local-docs\//i.test(normalized)) {
+    return 'Refusing to track or commit file inside .local-docs/ (internal/private workspace folder).';
+  }
+  if (/(?:^|\/)vault\//i.test(normalized) && !/^src\/vault\//i.test(normalized)) {
+    return 'Refusing to track or commit file inside a vault/ directory (personal memory vault).';
+  }
+  if (
+    /(?:^|\/)\.env(?:\.|$)/i.test(normalized) &&
+    !/(?:^|\/)\.env\.(?:example|sample|template)$/i.test(normalized)
+  ) {
+    return 'Refusing to track or commit .env secret file (only .env.example/.sample/.template are allowed).';
+  }
+  if (/\.(?:sqlite|sqlite3|db)(?:-(?:wal|shm))?$/i.test(normalized)) {
+    return 'Refusing to track or commit SQLite/database file.';
+  }
+  return null;
+}
+
+function collectStagedFiles(rootDir) {
   const out = execFileSync(
     'git',
     ['diff', '--cached', '-z', '--name-only', '--diff-filter=ACMR'],
@@ -196,14 +239,14 @@ function collectStagedFiles() {
   return [...new Set(out.split('\0').filter(Boolean).map((p) => p.replace(/\\/g, '/')))].sort();
 }
 
-function readStagedBuffer(rel) {
+function readStagedBuffer(rootDir, rel) {
   return execFileSync('git', ['show', `:${rel}`], {
     cwd: rootDir,
     maxBuffer: 32 * 1024 * 1024,
   });
 }
 
-function collectFiles() {
+function collectFiles(rootDir) {
   try {
     const out = execFileSync(
       'git',
@@ -232,6 +275,17 @@ function isAllowedDrivePath(rawPath) {
   );
 }
 
+function isAllowedWslMountPath(drive, rest) {
+  const normalized = `${drive.toLowerCase()}:/${rest.replace(/\/+/g, '/').toLowerCase()}`;
+  if (isAllowedDrivePath(normalized)) return true;
+  if (drive.toLowerCase() === 'c') {
+    return ALLOWED_WSL_C_PREFIXES.some(
+      (prefix) => normalized === prefix || normalized.startsWith(`${prefix}/`) || normalized.startsWith(`${prefix}-`),
+    );
+  }
+  return false;
+}
+
 function isAllowedSkToken(token) {
   const lower = token.toLowerCase();
   return ALLOWED_SK_PREFIXES.some((prefix) => lower.startsWith(prefix));
@@ -250,41 +304,85 @@ function isAllowedEmail(email) {
 }
 
 function scanLine(file, lineNum, line, violations, blocklistRules = []) {
-  // 1a. Windows user home path: C:/Users/<name> or C:\Users\<name>
-  const winUserRe = /[A-Za-z]:[/\\]Users[/\\]([A-Za-z0-9._-]+)/gi;
+  // 1a. Windows user home path: C:/Users/<name>, C:\Users\<name>, JSON-escaped C:\\Users\\<name>, file:///C:/Users/<name>
+  // Supports non-ASCII usernames and multi-word usernames (e.g. C:/Users/John SecretLast/...)
+  const winUserRe = new RegExp(
+    `(?<![A-Za-z0-9])(?:(?<=["'\`])([A-Za-z]:[/\\\\]+Users[/\\\\]+(${USER_CHAR}+(?: ${USER_CHAR}+){1,3}))(?=["'\`])|([A-Za-z]:[/\\\\]+Users[/\\\\]+(${USER_CHAR}+(?: ${USER_CHAR}+){1,3}(?=[/\\\\])|${USER_CHAR}+)))`,
+    'gi',
+  );
   for (const m of line.matchAll(winUserRe)) {
-    const user = m[1].toLowerCase();
+    const rawMatch = m[1] ?? m[3];
+    const user = (m[2] ?? m[4]).toLowerCase();
     if (!ALLOWED_USERNAMES.has(user)) {
       violations.push({
         file,
         line: lineNum,
         rule: 'local-home-path',
-        match: m[0],
-        message: `Local Windows user path detected ("${m[0]}"). Use "~/" or an allowlisted placeholder (e.g. Alice, your-user).`,
+        match: rawMatch,
+        message: `Local Windows user path detected ("${rawMatch}"). Use "~/" or an allowlisted placeholder (e.g. Alice, your-user).`,
       });
     }
   }
 
-  // 1b. POSIX user home path: /Users/<name> or /home/<name> (excluding URLs)
-  const posixUserRe = /(^|[\s"'`(\[=,:（【「《、：，；])(\/(?:Users|home)\/([A-Za-z0-9._-]+))/g;
+  // 1b. POSIX user home path: /Users/<name>, /home/<name>, file:///Users/<name>, file:///home/<name>
+  // (skips http:// and https:// URLs, but inspects file:/// URLs)
+  const posixPrefix = String.raw`(^|[\s"'` + '`' + String.raw`(\[=,:（【「《、：，；]|[Ff][Ii][Ll][Ee]:\/\/(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt])?)`;
+  const posixUserRe = new RegExp(
+    `${posixPrefix}(?:(?<=["'\`]|["'\`][Ff][Ii][Ll][Ee]:\\/\\/)(\\/(?:Users|home)\\/(${USER_CHAR}+(?: ${USER_CHAR}+){1,3}))(?=["'\`])|(\\/(?:Users|home)\\/(${USER_CHAR}+(?: ${USER_CHAR}+){1,3}(?=\\/)|${USER_CHAR}+)))`,
+    'g',
+  );
   for (const m of line.matchAll(posixUserRe)) {
-    const idx = m.index ?? 0;
-    const prefixBefore = line.slice(Math.max(0, idx - 8), idx + m[1].length);
-    if (/:\/\/$/.test(prefixBefore)) continue;
-    const user = m[3].toLowerCase();
+    const rawMatch = m[2] ?? m[4];
+    const user = (m[3] ?? m[5]).toLowerCase();
     if (!ALLOWED_USERNAMES.has(user)) {
       violations.push({
         file,
         line: lineNum,
         rule: 'local-home-path',
-        match: m[2],
-        message: `Local POSIX user path detected ("${m[2]}"). Use "~/" or an allowlisted placeholder (e.g. alice, your-user).`,
+        match: rawMatch,
+        message: `Local POSIX user path detected ("${rawMatch}"). Use "~/" or an allowlisted placeholder (e.g. alice, your-user).`,
       });
     }
   }
 
-  // 2. Non-C Windows drive paths (D:/..., E:\..., etc.)
-  const driveRe = /(^|[\s"'`(\[=,:（【「《、：，；])([D-Z]:[/\\][^:\s"'`)\],;<>）】」》、：，；]+)/g;
+  // 1c. WSL Windows mount paths: /mnt/<drive>/Users/<name> and non-allowlisted /mnt/<drive>/...
+  const wslUserRe = new RegExp(
+    `${posixPrefix}(?:(?<=["'\`]|["'\`][Ff][Ii][Ll][Ee]:\\/\\/)(\\/mnt\\/[a-zA-Z]\\/[Uu][Ss][Ee][Rr][Ss]\\/(${USER_CHAR}+(?: ${USER_CHAR}+){1,3}))(?=["'\`])|(\\/mnt\\/[a-zA-Z]\\/[Uu][Ss][Ee][Rr][Ss]\\/(${USER_CHAR}+(?: ${USER_CHAR}+){1,3}(?=\\/)|${USER_CHAR}+)))`,
+    'g',
+  );
+  for (const m of line.matchAll(wslUserRe)) {
+    const rawMatch = m[2] ?? m[4];
+    const user = (m[3] ?? m[5]).toLowerCase();
+    if (!ALLOWED_USERNAMES.has(user)) {
+      violations.push({
+        file,
+        line: lineNum,
+        rule: 'local-home-path',
+        match: rawMatch,
+        message: `Local WSL Windows user path detected ("${rawMatch}"). Use "~/" or an allowlisted placeholder (e.g. Alice, your-user).`,
+      });
+    }
+  }
+
+  const wslMountRe = /(^|[\s"'`(\[=,:（【「《、：，；]|[Ff][Ii][Ll][Ee]:\/\/(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt])?)(\/mnt\/([a-zA-Z])\/([^:\s"'`)\],;<>）】」》、：，；]+))/g;
+  for (const m of line.matchAll(wslMountRe)) {
+    const rawMatch = m[2];
+    const drive = m[3];
+    const rest = m[4];
+    if (/^users(?:\/|$)/i.test(rest)) continue;
+    if (!isAllowedWslMountPath(drive, rest)) {
+      violations.push({
+        file,
+        line: lineNum,
+        rule: 'personal-drive-path',
+        match: rawMatch,
+        message: `Personal WSL Windows mount path detected ("${rawMatch}"). Replace with a cross-platform path ("~/...") or neutral fixture.`,
+      });
+    }
+  }
+
+  // 2. Non-C Windows drive paths (D:/..., d:/..., E:\..., d:\\..., file:///d:/..., etc.)
+  const driveRe = /(^|[\s"'`(\[=,:（【「《、：，；]|[Ff][Ii][Ll][Ee]:\/\/(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt])?\/?)([d-z]:[/\\]+[^:\s"'`)\],;<>）】」》、：，；]+)/gi;
   for (const m of line.matchAll(driveRe)) {
     const raw = m[2];
     if (!isAllowedDrivePath(raw)) {
@@ -312,8 +410,8 @@ function scanLine(file, lineNum, line, violations, blocklistRules = []) {
     }
   }
 
-  // 3b. GitHub / Slack / AWS tokens
-  const vendorTokenRe = /\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{15,}|AKIA[0-9A-Z]{16})\b/g;
+  // 3b. GitHub / Slack / AWS / Google API tokens
+  const vendorTokenRe = /(?<![A-Za-z0-9_])(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{15,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})(?![A-Za-z0-9_-])/g;
   for (const m of line.matchAll(vendorTokenRe)) {
     violations.push({
       file,
@@ -384,18 +482,22 @@ function scanLine(file, lineNum, line, violations, blocklistRules = []) {
 function parseCliOptions(argv) {
   const staged = argv.includes('--staged');
   const explicitFiles = [];
+  let rootDir = defaultRootDir;
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--file' && argv[i + 1]) {
       explicitFiles.push(argv[i + 1]);
       i++;
+    } else if (argv[i] === '--root' && argv[i + 1]) {
+      rootDir = path.resolve(argv[i + 1]);
+      i++;
     }
   }
-  return { staged, explicitFiles };
+  return { staged, explicitFiles, rootDir };
 }
 
 function main() {
-  const { staged, explicitFiles } = parseCliOptions(process.argv.slice(2));
-  const blocklistRules = loadLocalBlocklist();
+  const { staged, explicitFiles, rootDir } = parseCliOptions(process.argv.slice(2));
+  const blocklistRules = loadLocalBlocklist(rootDir);
   const violations = [];
   let scanned = 0;
 
@@ -413,18 +515,18 @@ function main() {
       }
     }
   } else {
-    const files = staged ? collectStagedFiles() : collectFiles();
+    const files = staged ? collectStagedFiles(rootDir) : collectFiles(rootDir);
     for (const rel of files) {
-      if (rel.startsWith('.local-docs/')) {
-        if (staged) {
-          violations.push({
-            file: rel,
-            line: 1,
-            rule: 'local-docs-staged',
-            match: rel,
-            message: 'Refusing to commit file inside .local-docs/ (internal/private workspace folder).',
-          });
-        }
+      const bannedReason = getBannedPathReason(rel);
+      if (bannedReason) {
+        scanned++;
+        violations.push({
+          file: rel,
+          line: 1,
+          rule: 'banned-path',
+          match: rel,
+          message: bannedReason,
+        });
         continue;
       }
       if (SKIP_FILES.has(rel)) continue;
@@ -433,7 +535,7 @@ function main() {
 
       let buf;
       if (staged) {
-        buf = readStagedBuffer(rel);
+        buf = readStagedBuffer(rootDir, rel);
       } else {
         const abs = path.join(rootDir, rel);
         if (!fs.existsSync(abs)) continue;

@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/icon-dark.svg" alt="Obsidiary" width="96" height="96" />
+
 # Obsidiary
 
 **Local-first, Obsidian-backed, vendor-neutral long-term memory infrastructure for AI Agents.**
@@ -33,8 +35,8 @@ Zero Docker. Zero external graph databases. Zero native C++ build toolchains. Bu
 - **Claude-Native Proactive Memory + Auto-Dream 2.1**:
   - Agents silently persist cross-session value (preferences, principles, architectural decisions, environment facts) with **Safe-by-Default** lossless merging, CAS optimistic locking (`expected_content_hash`), and Evergreen Shrink Guards;
   - **Auto-Dream 2.1** background consolidation with 4 cheap-to-expensive gates, write-quiescence cooldown, 3-tier model routing (Tier 1 independent OpenAI-compatible API / local Ollama → Tier 2 host lightweight subagent → Tier 3 manual), and 4-way conflict resolution (`MERGE` / `SUPERSEDE` / `COEXIST` / `KEEP_SEPARATE`).
-- **Workspace Vaults (Dual-Scope Isolation)**: Bind a dedicated, physically isolated Obsidian vault (`~/.obsidiary/vaults/<slug>/`) 1-to-1 to any sensitive or standalone project directory — invisible outside that workspace, protected by bidirectional anti-contamination guards, and configurable with independent `dreamMode` / `embeddingMode` (`inherit` / `host-tier2` / `local-only` / `off`) and `strictLock`.
-- **Multi-Surface Visual Control Plane**: One single-file UI (`dist/ui/dashboard.html`) powers the **SEP-1865 MCP App** (Antigravity & Claude Desktop), the **DeepSeek Harness native left-sidebar panel**, and the auto-hosted **Local Web UI** (`http://127.0.0.1:4319`, loopback-only with CSRF & Origin protection).
+- **Workspace Vaults (Dual-Scope Isolation)**: Bind a dedicated, physically isolated Obsidian vault (`~/.obsidiary/vaults/<slug>/`) 1-to-1 to any sensitive or standalone project directory — invisible outside that workspace, protected by bidirectional anti-contamination guards, and configurable with independent `dreamMode` (`inherit` / `host-tier2` / `local-only`), `embeddingMode` (`inherit` / `local-only` / `off`), and `strictLock`.
+- **Multi-Surface Visual Control Plane**: One single-file UI (`dist/ui/dashboard.html`) with built-in **CN / EN (`中 / EN`) bilingual switching** (auto-detecting browser language + manual override) powers the **SEP-1865 MCP App** (Antigravity & Claude Desktop), the **DeepSeek Harness native left-sidebar panel**, and the auto-hosted **Local Web UI** (`http://127.0.0.1:4319`, loopback-only with CSRF & Origin protection).
 
 ## Architecture
 
@@ -205,8 +207,8 @@ obsidiary embed-config --provider openai --base-url https://api.openai.com/v1 --
 
 ### Privacy Hard Invariants
 
-- **Private Notes**: Any note with `visibility: private` in frontmatter, a `#private` tag, or `private` in its filename/path is **strictly blocked** from MCP tools, `MEMORY.md`, embeddings, Pre-Recall, and Auto-Dream LLMs.
-- **Local-Only Workspace Clamping**: Setting `--mode local-only` (or `--embedding-mode local-only`) blocks remote cloud embedding and Dream LLM calls for that workspace — including downgrading concurrent global Pre-Recall inside that workspace so your prompts are never leaked to external endpoints.
+- **Private Notes**: Any note with `visibility: private` in frontmatter, `tags: [private]`, a `#private` tag, or `private` in its filename/path (with or without YAML frontmatter) is **strictly blocked** from MCP read/write tools, `MEMORY.md`, embeddings, Pre-Recall, Auto-Dream LLMs, and default Git/Control Plane views.
+- **Local-Only Cloud-Egress Protection**: Both note-level `visibility: local-only` and Workspace Vault `--mode local-only` (or `--embedding-mode local-only`) block remote cloud embedding and Dream LLM calls (including `fastBaseUrl`) — and downgrade concurrent global Pre-Recall inside a `local-only` workspace so your prompts and notes are never leaked to external endpoints.
 
 ## CLI Quick Reference
 

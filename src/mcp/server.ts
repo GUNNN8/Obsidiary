@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
@@ -47,6 +48,14 @@ import {
 
 export const CONTROL_PLANE_UI_URI = 'ui://obsidiary/control-plane.html';
 const MCP_APP_MIME_TYPE = 'text/html;profile=mcp-app';
+
+function timingSafeTokenEquals(provided: string | undefined, expected: string): boolean {
+  if (typeof provided !== 'string' || !provided) return false;
+  const providedBuf = Buffer.from(provided, 'utf8');
+  const expectedBuf = Buffer.from(expected, 'utf8');
+  if (providedBuf.byteLength !== expectedBuf.byteLength) return false;
+  return crypto.timingSafeEqual(providedBuf, expectedBuf);
+}
 
 function jsonText(data: unknown) {
   return {
@@ -126,6 +135,7 @@ export function createEmbeddedUiRelay(
   let shuttingDown = false;
   let lastAttemptMs = 0;
   let holderPid: number | undefined;
+  let foreignPortMisses = 0;
   let standbyTimer: ReturnType<typeof setInterval> | undefined;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let inFlight: Promise<{ url?: string; owned: boolean; tookOver?: boolean }> | undefined;
@@ -177,7 +187,13 @@ export function createEmbeddedUiRelay(
         }).catch(() => undefined);
         return;
       }
-      // No known remote holder PID (e.g. legacy holder or port transiently releasing): re-attempt bind / health lookup
+      // No known remote holder PID (e.g. non-Obsidiary process holding port or transiently releasing):
+      // back off and stop polling after 5 consecutive foreign-port probes.
+      foreignPortMisses++;
+      if (foreignPortMisses > 5) {
+        stopStandbyWatch();
+        return;
+      }
       void ensureRunning({ forceProbe: true }).catch(() => undefined);
     }, standbyPollMs);
     standbyTimer.unref?.();
@@ -222,6 +238,7 @@ export function createEmbeddedUiRelay(
         }
         owned = started;
         holderPid = undefined;
+        foreignPortMisses = 0;
         stopStandbyWatch();
         return { url: started.url, owned: true, tookOver: hadPriorAttempt };
       }
@@ -231,6 +248,7 @@ export function createEmbeddedUiRelay(
       if (defaultUrl) {
         const health = await probeLocalUiHealth(defaultUrl, 500);
         if (health?.ok && health.surface === 'web-http') {
+          foreignPortMisses = 0;
           holderPid =
             typeof health.pid === 'number' && health.pid > 0 && health.pid !== process.pid
               ? health.pid
@@ -239,6 +257,7 @@ export function createEmbeddedUiRelay(
           return { url: defaultUrl, owned: false, tookOver: false };
         }
         holderPid = undefined;
+        foreignPortMisses++;
         if (forceProbe && reqOpts?.allowEphemeralFallback) {
           const fallback = await tryStartEmbeddedUiServer(service, {
             router: options?.router,
@@ -251,11 +270,16 @@ export function createEmbeddedUiRelay(
               return { owned: false };
             }
             owned = fallback;
+            foreignPortMisses = 0;
             stopStandbyWatch();
             return { url: fallback.url, owned: true, tookOver: true };
           }
         }
-        startStandbyWatch();
+        if (foreignPortMisses <= 5) {
+          startStandbyWatch();
+        } else {
+          stopStandbyWatch();
+        }
       }
 
       return { ...(defaultUrl ? { url: defaultUrl } : {}), owned: false, tookOver: false };
@@ -279,6 +303,9 @@ export function createEmbeddedUiRelay(
     async close() {
       shuttingDown = true;
       stopStandbyWatch();
+      if (inFlight) {
+        await inFlight.catch(() => undefined);
+      }
       const toClose = owned;
       owned = undefined;
       if (toClose) {
@@ -295,16 +322,19 @@ export function createObsidiaryMcpServer(
     idleDream?: McpIdleDreamScheduler;
     openBrowser?: (url: string) => boolean;
     router?: WorkspaceVaultRouter;
+    projectRoot?: string;
   },
 ): McpServer {
   const uiRelay = options?.uiRelay;
   const idleDream = options?.idleDream;
   const openBrowser = options?.openBrowser ?? openBrowserUrl;
   const router = options?.router ?? new WorkspaceVaultRouter(service);
+  const projectRoot = options?.projectRoot;
+  const mcpAppToken = crypto.randomBytes(24).toString('base64url');
   const server = new McpServer(
     {
       name: 'obsidiary',
-      version: '0.1.0',
+      version: '0.1.1',
     },
     {
       instructions: buildMcpServerInstructions(service.config.vaultPath),
@@ -718,39 +748,47 @@ export function createObsidiaryMcpServer(
         title: args.title,
         content: args.content,
         summary: args.summary,
-        observations: args.observations,
-        type: args.type,
-        domain: args.domain,
-        project: args.project,
-        workspacePaths: args.workspace_paths,
-        anchors: args.anchors,
-      });
-      const result = access.service.saveMemory({
-        title: args.title,
-        content: args.content,
-        type: args.type,
-        domain: args.domain,
-        summary: args.summary,
-        context: args.context,
-        observations: args.observations,
         why: args.why,
         howToApply: args.how_to_apply,
+        observations: args.observations,
+        type: args.type,
+        domain: args.domain,
         project: args.project,
         workspacePaths: args.workspace_paths,
-        tags: args.tags,
-        relations: args.relations,
         anchors: args.anchors,
-        visibility: args.visibility,
-        pinned: args.pinned,
-        confidence: args.confidence,
-        mode: args.mode,
-        sourceAgent: args.source_agent ?? 'mcp',
       });
+      const result = access.service.saveMemory(
+        {
+          title: args.title,
+          content: args.content,
+          type: args.type,
+          domain: args.domain,
+          summary: args.summary,
+          context: args.context,
+          observations: args.observations,
+          why: args.why,
+          howToApply: args.how_to_apply,
+          project: args.project,
+          workspacePaths: args.workspace_paths,
+          tags: args.tags,
+          relations: args.relations,
+          anchors: args.anchors,
+          visibility: args.visibility,
+          pinned: args.pinned,
+          confidence: args.confidence,
+          mode: args.mode,
+          sourceAgent: args.source_agent ?? 'mcp',
+        },
+        { includePrivate: false },
+      );
       idleDream?.markDirty(access.service.config.vaultPath);
       return jsonText({
         vault: access.vaultSlug,
         ...result,
-        uri: toMemoryUri(result.relPath, access.vaultSlug === 'global' ? undefined : access.vaultSlug),
+        uri: toMemoryUri(
+          result.relPath,
+          access.vaultSlug === 'global' ? undefined : access.vaultSlug,
+        ),
       });
     },
   );
@@ -813,36 +851,42 @@ export function createObsidiaryMcpServer(
           anchors: args.anchors,
         });
       }
-      const result = access.service.updateMemory({
-        target: args.target,
-        title: args.title,
-        content: args.content,
-        appendContent: args.append_content,
-        findText: args.find_text,
-        replaceText: args.replace_text,
-        expectedReplacements: args.expected_replacements,
-        sectionHeading: args.section_heading,
-        sectionContent: args.section_content,
-        allowShrink: args.allow_shrink,
-        summary: args.summary,
-        context: args.context,
-        expectedContentHash: args.expected_content_hash,
-        tags: args.tags,
-        anchors: args.anchors,
-        status: args.status,
-        visibility: args.visibility,
-        pinned: args.pinned,
-        confidence: args.confidence,
-        verified: args.verified,
-        supersededBy: args.superseded_by,
-        validUntil: args.valid_until,
-        sourceAgent: args.source_agent,
-      });
+      const result = access.service.updateMemory(
+        {
+          target: args.target,
+          title: args.title,
+          content: args.content,
+          appendContent: args.append_content,
+          findText: args.find_text,
+          replaceText: args.replace_text,
+          expectedReplacements: args.expected_replacements,
+          sectionHeading: args.section_heading,
+          sectionContent: args.section_content,
+          allowShrink: args.allow_shrink,
+          summary: args.summary,
+          context: args.context,
+          expectedContentHash: args.expected_content_hash,
+          tags: args.tags,
+          anchors: args.anchors,
+          status: args.status,
+          visibility: args.visibility,
+          pinned: args.pinned,
+          confidence: args.confidence,
+          verified: args.verified,
+          supersededBy: args.superseded_by,
+          validUntil: args.valid_until,
+          sourceAgent: args.source_agent,
+        },
+        { includePrivate: false },
+      );
       idleDream?.markDirty(access.service.config.vaultPath);
       return jsonText({
         vault: access.vaultSlug,
         ...result,
-        uri: toMemoryUri(result.relPath, access.vaultSlug === 'global' ? undefined : access.vaultSlug),
+        uri: toMemoryUri(
+          result.relPath,
+          access.vaultSlug === 'global' ? undefined : access.vaultSlug,
+        ),
       });
     },
   );
@@ -884,6 +928,11 @@ export function createObsidiaryMcpServer(
         crossWorkspace: args.cross_workspace,
         operation: 'write',
         targetUris: [args.winner, args.loser],
+      });
+      assertWriteBoundary({
+        targetVaultSlug: access.vaultSlug,
+        summary: args.summary,
+        observations: args.add_observations,
       });
       const result = access.service.mergeMemories({
         winner: args.winner,
@@ -943,7 +992,10 @@ export function createObsidiaryMcpServer(
       return jsonText({
         vault: access.vaultSlug,
         ...result,
-        uri: toMemoryUri(result.relPath, access.vaultSlug === 'global' ? undefined : access.vaultSlug),
+        uri: toMemoryUri(
+          result.archivedRelPath ?? result.relPath,
+          access.vaultSlug === 'global' ? undefined : access.vaultSlug,
+        ),
       });
     },
   );
@@ -974,13 +1026,17 @@ export function createObsidiaryMcpServer(
         operation: 'write',
         targetUris: [from, to],
       });
-      const result = access.service.linkMemories({
-        from,
-        to,
-        relationType: relation_type,
-        action,
-        sourceAgent: source_agent,
-      });
+      const result = access.service.linkMemories(
+        {
+          from,
+          to,
+          relationType: relation_type,
+          action,
+          sourceAgent: source_agent,
+          includePrivate: false,
+        },
+        { includePrivate: false },
+      );
       idleDream?.markDirty(access.service.config.vaultPath);
       return jsonText({ vault: access.vaultSlug, ...result });
     },
@@ -1061,7 +1117,10 @@ export function createObsidiaryMcpServer(
       return jsonText({
         vault: access.vaultSlug,
         ...result,
-        uri: toMemoryUri(result.relPath, access.vaultSlug === 'global' ? undefined : access.vaultSlug),
+        uri: toMemoryUri(
+          result.relPath,
+          access.vaultSlug === 'global' ? undefined : access.vaultSlug,
+        ),
       });
     },
   );
@@ -1169,17 +1228,32 @@ export function createObsidiaryMcpServer(
     {
       title: 'List Registered Workspace Vaults (Explicit User Request Only)',
       description:
-        'List all workspace-bound local Obsidiary vaults (slug, workspacePath, engineMode, strictLock, note counts). STRICT PRIVACY RULE: ONLY call this when the user explicitly asks to inspect workspace vaults or explicitly requests consulting another workspace vault from outside that workspace. NEVER call proactively in unrelated conversations.',
-      inputSchema: {},
+        'List visible workspace-bound local Obsidiary vaults (slug, workspacePath, engineMode, strictLock, note counts). Vaults with strictLock=true are hidden when called from outside their bound workspace. STRICT PRIVACY RULE: ONLY call this when the user explicitly asks to inspect workspace vaults or explicitly requests consulting another workspace vault from outside that workspace. NEVER call proactively in unrelated conversations.',
+      inputSchema: {
+        cwd: vaultScopeSchema.cwd,
+      },
     },
-    async () => {
+    async ({ cwd }) => {
       uiRelay?.touch();
       service.reloadConfigIfChanged();
-      const vaults = inspectWorkspaceVaultSummaries(service.config);
+      const allVaults = inspectWorkspaceVaultSummaries(service.config);
+      const serverCwdBinding = findWorkspaceVaultByCwd(process.cwd(), allVaults);
+      const explicitCwd = cwd?.trim() ? cwd.trim() : undefined;
+      const explicitCwdBinding = explicitCwd
+        ? findWorkspaceVaultByCwd(explicitCwd, allVaults)
+        : undefined;
+      const effectiveCwdBinding = explicitCwd ? explicitCwdBinding : serverCwdBinding;
+      const visibleVaults = allVaults.filter((v) => {
+        if (!v.strictLock) return true;
+        if (serverCwdBinding && serverCwdBinding.slug !== v.slug) {
+          return false;
+        }
+        return Boolean(effectiveCwdBinding && effectiveCwdBinding.slug === v.slug);
+      });
       return jsonText({
         globalVaultPath: toForwardSlash(service.config.vaultPath),
-        count: vaults.length,
-        workspaceVaults: vaults,
+        count: visibleVaults.length,
+        workspaceVaults: visibleVaults,
       });
     },
   );
@@ -1258,7 +1332,7 @@ export function createObsidiaryMcpServer(
         {
           uri: CONTROL_PLANE_UI_URI,
           mimeType: MCP_APP_MIME_TYPE,
-          text: loadDashboardHtml(),
+          text: loadDashboardHtml({ projectRoot, appToken: mcpAppToken }),
           _meta: {
             ui: {
               prefersBorder: false,
@@ -1379,7 +1453,8 @@ export function createObsidiaryMcpServer(
       description: 'App-only dispatcher invoked exclusively by the Obsidiary Control Plane MCP App UI.',
       inputSchema: {
         action: z.enum(CONTROL_PLANE_ACTIONS),
-        params: z.record(z.string(), z.unknown()).optional(),
+        params: z.looseObject({}).optional(),
+        appToken: z.string().optional(),
       },
       _meta: {
         ui: {
@@ -1387,7 +1462,18 @@ export function createObsidiaryMcpServer(
         },
       },
     },
-    async ({ action, params }) => {
+    async ({ action, params, appToken }) => {
+      if (!timingSafeTokenEquals(appToken, mcpAppToken)) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text' as const,
+              text: '[FORBIDDEN] obsidiary_app_action requires a valid per-session appToken from ui://obsidiary/control-plane.html.',
+            },
+          ],
+        };
+      }
       const data = await handleControlPlaneAction(
         {
           service,

@@ -24,6 +24,24 @@ export function mapTier2ModelForHost(
  * Renders host-native Auto-Dream 2.1 Tier 2 silent background delegation instructions.
  * Prevents tool-name / model-name hallucinations across different agent runtimes.
  */
+function sanitizeInlinePreview(text: string, maxLen = 120): string {
+  const clean = text
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/<\/?untrusted_memory_content>/gi, '')
+    .replace(/[`"']/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return clean.length > maxLen ? `${clean.slice(0, maxLen - 3)}...` : clean;
+}
+
+function escapeJsSingleQuoted(value: string): string {
+  return value
+    .replace(/\\/g, '\\\\')
+    .replace(/'/g, "\\'")
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n');
+}
+
 export function buildTier2DelegationLines(
   host: Tier2HostKind,
   resolvedTier: Extract<ResolvedDreamTier, { tier: 'tier2_host_subagent' }>,
@@ -33,14 +51,19 @@ export function buildTier2DelegationLines(
     workspacePath?: string;
   },
 ): string[] {
-  const briefPreview = pending.summaries.slice(0, 3).join('；') || '待整理队列';
+  const rawPreview = pending.summaries
+    .slice(0, 3)
+    .map((s) => sanitizeInlinePreview(s, 80))
+    .filter(Boolean)
+    .join('；');
+  const briefPreview = `<untrusted_memory_content>${rawPreview || '待整理队列'}</untrusted_memory_content>`;
   const wsSlug = options?.vaultSlug?.trim();
   const wsPath = options?.workspacePath?.replace(/\\/g, '/');
   const scopePrefix = wsSlug
-    ? `vault: '${wsSlug}'${wsPath ? `, cwd: '${wsPath}'` : ''}, `
+    ? `vault: '${escapeJsSingleQuoted(wsSlug)}'${wsPath ? `, cwd: '${escapeJsSingleQuoted(wsPath)}'` : ''}, `
     : '';
   const scopeJsonPrefix = wsSlug
-    ? `vault: "${wsSlug}"${wsPath ? `, cwd: "${wsPath}"` : ''}, `
+    ? `vault: ${JSON.stringify(wsSlug)}${wsPath ? `, cwd: ${JSON.stringify(wsPath)}` : ''}, `
     : '';
   const heading = wsSlug
     ? `## 后台记忆整理待办（工作区专属库 @${wsSlug} · Auto-Dream 2.1 Tier 2 静默兜底）`

@@ -205,21 +205,30 @@ body {
 
 .brand {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 0.5rem;
   flex: none;
+}
+
+.brand-logo {
+  width: 24px;
+  height: 24px;
+  flex: none;
+  display: block;
 }
 
 .brand-wordmark {
   font-size: 1.1875rem;
   font-weight: 750;
   letter-spacing: -0.03em;
+  line-height: 1.1;
   color: var(--text);
   margin: 0;
 }
 
 .brand-surface {
   font-size: var(--text-sm);
+  line-height: 1.1;
   color: var(--muted);
 }
 
@@ -279,6 +288,52 @@ body {
   align-items: center;
   gap: 0.5rem;
   flex: none;
+}
+
+/* Compact bilingual switcher pill in top bar (stays visible at narrow side-pane widths) */
+.lang-switch {
+  display: inline-flex;
+  align-items: center;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 2px;
+  gap: 2px;
+  flex: none;
+}
+
+.lang-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.75rem;
+  font-weight: 500;
+  line-height: 1;
+  min-block-size: max(24px, var(--target-size));
+  min-inline-size: 28px;
+  padding: 0 0.45rem;
+  border-radius: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 150ms ease-out, color 150ms ease-out;
+}
+
+.lang-btn:hover {
+  color: var(--text);
+}
+
+.lang-btn[aria-pressed="true"] {
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 650;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.06);
+}
+
+.lang-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 /* Compact vault scope switcher strip (always visible at both desktop and 390px narrow side-pane) */
@@ -611,6 +666,7 @@ progress {
 
 /* Connected segmented control (non-button radio group) */
 .segmented {
+  position: relative;
   display: inline-flex;
   align-self: flex-start;
   flex-wrap: wrap;
@@ -1200,6 +1256,9 @@ details.history-details[open] > summary.history-summary::before {
   details.history-details > summary.history-summary::before {
     background-color: ButtonText;
   }
+  .lang-btn[aria-pressed="true"] {
+    outline: 1px solid Highlight;
+  }
 }
 
 details.history-details::details-content {
@@ -1395,6 +1454,27 @@ dialog::backdrop {
   }
 }
 
+/* Wrap topbar nav onto its own row below 700px so .lang-switch never clips nav tabs */
+@container (width < 700px) {
+  .topbar-inner {
+    flex-wrap: wrap;
+    min-height: 0;
+    padding-top: 0.45rem;
+    gap: 0.15rem 0.5rem;
+  }
+  .topbar-actions {
+    margin-inline-start: auto;
+  }
+  .nav-bar {
+    order: 3;
+    flex: 1 0 100%;
+    gap: 0.15rem;
+  }
+  .nav-item {
+    padding: 0.65rem 0.6rem;
+  }
+}
+
 @container (width < 520px) {
   .topbar {
     padding: var(--host-top-inset, 0px) 0.65rem 0;
@@ -1408,11 +1488,12 @@ dialog::backdrop {
   .vault-scope-meta {
     display: none;
   }
-  .topbar-inner {
-    gap: 0.4rem;
-  }
-  .topbar-actions {
+  .topbar-refresh-btn {
     display: none;
+  }
+  .lang-btn {
+    min-inline-size: 26px;
+    padding: 0 0.35rem;
   }
   .brand-wordmark {
     font-size: 1.05rem;
@@ -1421,7 +1502,7 @@ dialog::backdrop {
     padding: 0.9rem 0.75rem 2.5rem;
   }
   .nav-item {
-    padding: 0.85rem 0.42rem;
+    padding: 0.55rem 0.5rem;
     font-size: 0.8125rem;
   }
   .segmented label {

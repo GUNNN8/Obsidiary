@@ -6,14 +6,21 @@ import {
   inspectConnectedAgentsHealth,
   resolveDefaultConnectEnv,
 } from '../adapters/connect.js';
-import { getUserConfigPath, resolveConfig, toForwardSlash, type ObsidiaryConfig } from '../config.js';
+import {
+  getUserConfigPath,
+  resolveConfig,
+  resolveEffectiveConfigForVaultPath,
+  resolveWorkspaceVaultConfig,
+  toForwardSlash,
+  type ObsidiaryConfig,
+} from '../config.js';
 import { getEmbeddingCoverageStats, HttpEmbeddingProvider } from '../index/embeddings.js';
 import type { DreamPendingPayload, DreamReport } from '../types.js';
 import { readDreamPending } from './dream-gate.js';
 import { resolveDreamTier, type ResolvedDreamTier } from './dream-llm.js';
 import { resolveDreamWorkerScriptPath } from './dream-worker.js';
 import { ObsidiaryService } from './service.js';
-import { inspectWorkspaceVaultSummaries } from './workspace-vaults.js';
+import { findWorkspaceVaultByRef, inspectWorkspaceVaultSummaries } from './workspace-vaults.js';
 
 export interface DoctorCheckItem {
   id: string;
@@ -66,10 +73,19 @@ export async function runDoctorReport(options?: {
   projectRoot?: string;
   service?: ObsidiaryService;
 }): Promise<DoctorReport> {
-  const config =
-    options?.config ??
-    options?.service?.config ??
-    resolveConfig(options?.vaultOverride ? { vaultPath: options.vaultOverride } : undefined);
+  let resolvedConfig = options?.config ?? options?.service?.config;
+  if (!resolvedConfig) {
+    if (options?.vaultOverride?.trim()) {
+      const trimmed = options.vaultOverride.trim();
+      const bound = trimmed.startsWith('@') ? findWorkspaceVaultByRef(trimmed) : undefined;
+      resolvedConfig = bound
+        ? resolveWorkspaceVaultConfig(bound)
+        : resolveEffectiveConfigForVaultPath(trimmed);
+    } else {
+      resolvedConfig = resolveEffectiveConfigForVaultPath(resolveConfig().vaultPath);
+    }
+  }
+  const config = resolvedConfig;
   const projectRoot = options?.projectRoot ?? getObsidiaryProjectRoot();
   const env = resolveDefaultConnectEnv(projectRoot);
   const checks: DoctorCheckItem[] = [];
@@ -95,10 +111,11 @@ export async function runDoctorReport(options?: {
 
   if (vaultInitialized) {
     const ownedService = !options?.service;
-    const svc =
-      options?.service ??
-      new ObsidiaryService(config, undefined, { asyncGit: false, asyncEmbeddings: false });
+    let svc: ObsidiaryService | undefined;
     try {
+      svc =
+        options?.service ??
+        new ObsidiaryService(config, undefined, { asyncGit: false, asyncEmbeddings: false });
       const sync = svc.ensureSynced(false);
       const report = svc.dream({ applySafe: false });
       stats = report.stats;
@@ -119,9 +136,20 @@ export async function runDoctorReport(options?: {
         embProvider = svc.embeddingProvider;
         embCoverage = getEmbeddingCoverageStats(svc.database, embProvider.id);
       }
+    } catch (err) {
+      checks.push({
+        id: 'sqlite',
+        name: 'SQLite FTS5 & Graph Index',
+        ok: false,
+        detail: `SQLite index/history error: ${err instanceof Error ? err.message : String(err)} (try: obsidiary reindex --force)`,
+      });
     } finally {
-      if (ownedService) {
-        svc.close();
+      if (ownedService && svc) {
+        try {
+          svc.close();
+        } catch {
+          // ignore close error
+        }
       }
     }
   }
@@ -146,6 +174,14 @@ export async function runDoctorReport(options?: {
       ok: probe.reachable && probe.modelInstalled !== false,
       detail: `${probe.detail}${covStr}`,
     });
+  } else if (config.embedding.enabled && config.embedding.provider !== 'none') {
+    const missingEnv = config.embedding.apiKeyEnv?.trim();
+    checks.push({
+      id: 'embeddings',
+      name: 'V2 Semantic Embeddings',
+      ok: false,
+      detail: `Configured (${config.embedding.provider}:${config.embedding.model} @ ${config.embedding.baseUrl}) but credentials/endpoint unavailable${missingEnv ? ` (env ${missingEnv} is empty or unset)` : ''}`,
+    });
   } else {
     checks.push({
       id: 'embeddings',
@@ -163,7 +199,9 @@ export async function runDoctorReport(options?: {
   const distClaudeHookOk = Boolean(env.claudeHookEntryJs && fs.existsSync(env.claudeHookEntryJs));
   const distCodexHookOk = Boolean(env.codexHookEntryJs && fs.existsSync(env.codexHookEntryJs));
   const distDshPluginOk = fs.existsSync(path.resolve(projectRoot, 'dist', 'dsh-plugin.js'));
-  const distWorkerOk = fs.existsSync(resolveDreamWorkerScriptPath());
+  const distWorkerOk =
+    fs.existsSync(path.resolve(projectRoot, 'dist', 'dream-worker.js')) ||
+    fs.existsSync(resolveDreamWorkerScriptPath());
   const distUiOk = fs.existsSync(path.resolve(projectRoot, 'dist', 'ui', 'dashboard.html'));
   checks.push({
     id: 'binaries',
@@ -183,11 +221,14 @@ export async function runDoctorReport(options?: {
 
   const dreamTier = resolveDreamTier(config);
   const pendingDream = vaultInitialized ? readDreamPending(config.vaultPath) : null;
+  const dreamLlmConfiguredMissingCreds =
+    Boolean(config.dream.llm?.baseUrl && config.dream.llm?.model) &&
+    dreamTier.tier !== 'tier1_openai_api';
   checks.push({
     id: 'dream',
     name: 'Auto-Dream 2.1 Router',
-    ok: true,
-    detail: `${dreamTier.summary} | quiescence=${config.dream.quiescenceSeconds}s${pendingDream ? ` | pending L2: ${pendingDream.workItemsCount} item(s)` : ' | pending L2: 0'}`,
+    ok: !dreamLlmConfiguredMissingCreds,
+    detail: `${dreamTier.summary}${dreamLlmConfiguredMissingCreds ? ` | WARN: configured Tier 1 LLM (${config.dream.llm?.model}) missing API key` : ''} | quiescence=${config.dream.quiescenceSeconds}s${pendingDream ? ` | pending L2: ${pendingDream.workItemsCount} item(s)` : ' | pending L2: 0'}`,
   });
 
   const agentHealth = inspectConnectedAgentsHealth(config, env);

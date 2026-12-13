@@ -183,6 +183,15 @@ function asOptionalBoolean(val: unknown): boolean | undefined {
   return undefined;
 }
 
+function expandHomePath(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed === '~') return os.homedir();
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return path.join(os.homedir(), trimmed.slice(2));
+  }
+  return trimmed;
+}
+
 export function buildSanitizedConfigView(service: ObsidiaryService) {
   const persisted = loadUserConfig();
   const effective = service.config;
@@ -289,6 +298,41 @@ function writeFullUserConfig(nextCfg: PersistedUserConfig): void {
   writeUserConfigFile(nextCfg);
 }
 
+const ALLOWED_API_KEY_ENV_RE =
+  /^(?:[A-Z][A-Z0-9_]*_API_KEY|(?:OPENAI|DEEPSEEK|OPENROUTER|SILICONFLOW|ANTHROPIC|GEMINI|GOOGLE|OLLAMA|VLLM|GROQ|MISTRAL|TOGETHER|FIREWORKS|MOONSHOT|DASHSCOPE|ZHIPU|BAILIAN|OBSIDIARY|LLM|EMBEDDING|TEST)[A-Z0-9_]*_(?:KEY|TOKEN))$/;
+
+const BLOCKED_API_KEY_ENV_RE =
+  /(?:^|_)(?:AWS|AZURE_CLIENT|GITHUB|GH|GITLAB|NPM|PYPI|DOCKER|SSH|PG|POSTGRES|MYSQL|MONGO|REDIS|DATABASE|DB|STRIPE|SLACK|DISCORD|TELEGRAM|SECRET|PASSWORD|PASSWD|COOKIE|SESSION|PRIVATE)(?:_|$)/;
+
+function validateApiKeyEnvName(rawName: string): { ok: true } | { ok: false; error: string } {
+  if (!ALLOWED_API_KEY_ENV_RE.test(rawName) || BLOCKED_API_KEY_ENV_RE.test(rawName)) {
+    return {
+      ok: false,
+      error: `不支持的环境变量名 "${rawName}"：仅允许标准模型 API Key 环境变量（如 OPENAI_API_KEY、DEEPSEEK_API_KEY、*_API_KEY）。`,
+    };
+  }
+  return { ok: true };
+}
+
+function sameHttpOrigin(urlA?: string, urlB?: string): boolean {
+  const a = urlA?.trim();
+  const b = urlB?.trim();
+  if (!a || !b) return false;
+  try {
+    const parsedA = new URL(a);
+    const parsedB = new URL(b);
+    if (
+      (parsedA.protocol !== 'http:' && parsedA.protocol !== 'https:') ||
+      (parsedB.protocol !== 'http:' && parsedB.protocol !== 'https:')
+    ) {
+      return false;
+    }
+    return parsedA.origin === parsedB.origin;
+  } catch {
+    return false;
+  }
+}
+
 function validateHttpEndpointUrl(rawUrl: string): { ok: true } | { ok: false; error: string } {
   try {
     const parsed = new URL(rawUrl);
@@ -393,6 +437,11 @@ function saveControlPlaneConfig(service: ObsidiaryService, params: Record<string
       if (!baseUrl || !model) {
         throw new Error('启用 Tier 1 LLM 需要同时填写 Base URL 和 Model');
       }
+      const urlCheck = validateHttpEndpointUrl(baseUrl);
+      if (!urlCheck.ok) {
+        throw new Error(urlCheck.error);
+      }
+
       const prevLlm = existing.dream?.llm;
       const mergedLlm: DreamLlmEndpointConfig = {
         baseUrl,
@@ -409,17 +458,34 @@ function saveControlPlaneConfig(service: ObsidiaryService, params: Record<string
       const consEffort = parseReasoningEffort(llmIn.consolidationReasoningEffort);
       if (consEffort) mergedLlm.consolidationReasoningEffort = consEffort;
 
+      // Preserve unrendered CLI/manual LLM fields unless explicitly supplied
       const timeoutMs = asOptionalNumber(llmIn.timeoutMs);
       if (timeoutMs !== undefined && timeoutMs >= 1000) {
         mergedLlm.timeoutMs = Math.min(180_000, Math.floor(timeoutMs));
+      } else if (llmIn.timeoutMs === undefined && prevLlm?.timeoutMs !== undefined) {
+        mergedLlm.timeoutMs = prevLlm.timeoutMs;
       }
       const maxTokens = asOptionalNumber(llmIn.maxTokens);
       if (maxTokens !== undefined && maxTokens >= 64) {
         mergedLlm.maxTokens = Math.min(16_384, Math.floor(maxTokens));
+      } else if (llmIn.maxTokens === undefined && prevLlm?.maxTokens !== undefined) {
+        mergedLlm.maxTokens = prevLlm.maxTokens;
+      }
+      if (llmIn.reasoningEffort === undefined && prevLlm?.reasoningEffort) {
+        mergedLlm.reasoningEffort = prevLlm.reasoningEffort;
+      }
+      if (llmIn.fastBaseUrl === undefined && prevLlm?.fastBaseUrl) {
+        mergedLlm.fastBaseUrl = prevLlm.fastBaseUrl;
+        if (prevLlm.fastApiKeyEnv) mergedLlm.fastApiKeyEnv = prevLlm.fastApiKeyEnv;
+        if (prevLlm.fastApiKey) mergedLlm.fastApiKey = prevLlm.fastApiKey;
       }
 
       const apiKeyEnv = asOptionalString(llmIn.apiKeyEnv);
       if (apiKeyEnv) {
+        const envCheck = validateApiKeyEnvName(apiKeyEnv);
+        if (!envCheck.ok) {
+          throw new Error(envCheck.error);
+        }
         mergedLlm.apiKeyEnv = apiKeyEnv;
       }
 
@@ -429,10 +495,14 @@ function saveControlPlaneConfig(service: ObsidiaryService, params: Record<string
         if (rawKey) {
           mergedLlm.apiKey = rawKey;
         }
-      } else if (keyAction === 'keep' && prevLlm?.apiKey?.trim()) {
+      } else if (
+        keyAction === 'keep' &&
+        prevLlm?.apiKey?.trim() &&
+        sameHttpOrigin(baseUrl, prevLlm.baseUrl)
+      ) {
         mergedLlm.apiKey = prevLlm.apiKey.trim();
       }
-      // keyAction === 'clear' leaves mergedLlm.apiKey undefined
+      // keyAction === 'clear' or cross-origin baseUrl change leaves mergedLlm.apiKey undefined
 
       nextDream.llm = mergedLlm;
     }
@@ -445,6 +515,14 @@ function saveControlPlaneConfig(service: ObsidiaryService, params: Record<string
     const prevEmb = existing.embedding;
     const provider = parseProviderKind(eIn.provider) ?? prevEmb?.provider ?? 'none';
 
+    const rawEmbBaseUrl = asOptionalString(eIn.baseUrl);
+    if (rawEmbBaseUrl) {
+      const urlCheck = validateHttpEndpointUrl(rawEmbBaseUrl);
+      if (!urlCheck.ok) {
+        throw new Error(urlCheck.error);
+      }
+    }
+
     if (provider === 'none' || eIn.enabled === false) {
       const nextEmb: EmbeddingConfig = {
         ...(prevEmb ?? {}),
@@ -454,11 +532,15 @@ function saveControlPlaneConfig(service: ObsidiaryService, params: Record<string
       next.embedding = nextEmb;
     } else {
       const baseUrl =
-        asOptionalString(eIn.baseUrl) ??
+        rawEmbBaseUrl ??
         (provider === 'ollama' ? 'http://127.0.0.1:11434' : prevEmb?.baseUrl ?? '');
       const model = asOptionalString(eIn.model) ?? prevEmb?.model ?? '';
       if (!baseUrl || !model) {
         throw new Error('启用语义向量检索需要同时填写端点 URL 和模型名');
+      }
+      const urlCheck = validateHttpEndpointUrl(baseUrl);
+      if (!urlCheck.ok) {
+        throw new Error(urlCheck.error);
       }
 
       const nextEmb: EmbeddingConfig = {
@@ -469,13 +551,23 @@ function saveControlPlaneConfig(service: ObsidiaryService, params: Record<string
       };
 
       const apiKeyEnv = asOptionalString(eIn.apiKeyEnv);
-      if (apiKeyEnv) nextEmb.apiKeyEnv = apiKeyEnv;
+      if (apiKeyEnv) {
+        const envCheck = validateApiKeyEnvName(apiKeyEnv);
+        if (!envCheck.ok) {
+          throw new Error(envCheck.error);
+        }
+        nextEmb.apiKeyEnv = apiKeyEnv;
+      }
 
       const keyAction = asOptionalString(eIn.apiKeyAction) ?? 'keep';
       if (keyAction === 'set') {
         const rawKey = asOptionalString(eIn.apiKey);
         if (rawKey) nextEmb.apiKey = rawKey;
-      } else if (keyAction === 'keep' && prevEmb?.apiKey?.trim()) {
+      } else if (
+        keyAction === 'keep' &&
+        prevEmb?.apiKey?.trim() &&
+        sameHttpOrigin(baseUrl, prevEmb.baseUrl)
+      ) {
         nextEmb.apiKey = prevEmb.apiKey.trim();
       }
 
@@ -546,8 +638,19 @@ async function testDreamLlmConnection(service: ObsidiaryService, params: Record<
   }
 
   const apiKeyEnv = asOptionalString(params.apiKeyEnv);
+  if (apiKeyEnv) {
+    const envCheck = validateApiKeyEnvName(apiKeyEnv);
+    if (!envCheck.ok) {
+      return {
+        ok: false,
+        latencyMs: Date.now() - startedAt,
+        error: envCheck.error,
+      };
+    }
+  }
   const keyAction = asOptionalString(params.apiKeyAction) ?? 'keep';
   let resolvedKey: string | undefined;
+  let keyBlockedCrossOrigin = false;
   if (apiKeyEnv && process.env[apiKeyEnv]?.trim()) {
     resolvedKey = process.env[apiKeyEnv]!.trim();
   }
@@ -555,7 +658,16 @@ async function testDreamLlmConnection(service: ObsidiaryService, params: Record<
     if (keyAction === 'set') {
       resolvedKey = asOptionalString(params.apiKey);
     } else if (keyAction === 'keep') {
-      resolvedKey = persistedLlm?.apiKey?.trim() || service.config.dream.llm?.apiKey?.trim();
+      if (persistedLlm?.apiKey?.trim() && sameHttpOrigin(baseUrl, persistedLlm.baseUrl)) {
+        resolvedKey = persistedLlm.apiKey.trim();
+      } else if (
+        service.config.dream.llm?.apiKey?.trim() &&
+        sameHttpOrigin(baseUrl, service.config.dream.llm.baseUrl)
+      ) {
+        resolvedKey = service.config.dream.llm.apiKey.trim();
+      } else if (persistedLlm?.apiKey?.trim() || service.config.dream.llm?.apiKey?.trim()) {
+        keyBlockedCrossOrigin = true;
+      }
     }
   }
 
@@ -563,9 +675,11 @@ async function testDreamLlmConnection(service: ObsidiaryService, params: Record<
     return {
       ok: false,
       latencyMs: Date.now() - startedAt,
-      error: apiKeyEnv
-        ? `未检测到环境变量 ${apiKeyEnv} 的值，且未填写直存 API Key。`
-        : '非本机端点必须填写 API Key 或有效的环境变量名。',
+      error: keyBlockedCrossOrigin
+        ? '端点域名已变更，出于安全考虑不会向新地址复用旧的已保存 API Key；请重新填写 API Key 或环境变量名。'
+        : apiKeyEnv
+          ? `未检测到环境变量 ${apiKeyEnv} 的值，且未填写直存 API Key。`
+          : '非本机端点必须填写 API Key 或有效的环境变量名。',
     };
   }
 
@@ -660,12 +774,32 @@ async function testEmbeddingConnection(service: ObsidiaryService, params: Record
   }
 
   const apiKeyEnv = asOptionalString(params.apiKeyEnv);
+  if (apiKeyEnv) {
+    const envCheck = validateApiKeyEnvName(apiKeyEnv);
+    if (!envCheck.ok) {
+      return {
+        ok: false,
+        latencyMs: Date.now() - startedAt,
+        error: envCheck.error,
+      };
+    }
+  }
   const keyAction = asOptionalString(params.apiKeyAction) ?? 'keep';
   let inlineKey: string | undefined;
+  let keyBlockedCrossOrigin = false;
   if (keyAction === 'set') {
     inlineKey = asOptionalString(params.apiKey);
   } else if (keyAction === 'keep') {
-    inlineKey = persistedEmb?.apiKey?.trim() || service.config.embedding.apiKey?.trim();
+    if (persistedEmb?.apiKey?.trim() && sameHttpOrigin(baseUrl, persistedEmb.baseUrl)) {
+      inlineKey = persistedEmb.apiKey.trim();
+    } else if (
+      service.config.embedding.apiKey?.trim() &&
+      sameHttpOrigin(baseUrl, service.config.embedding.baseUrl)
+    ) {
+      inlineKey = service.config.embedding.apiKey.trim();
+    } else if (persistedEmb?.apiKey?.trim() || service.config.embedding.apiKey?.trim()) {
+      keyBlockedCrossOrigin = true;
+    }
   }
 
   const probeProvider = new HttpEmbeddingProvider({
@@ -684,9 +818,11 @@ async function testEmbeddingConnection(service: ObsidiaryService, params: Record
     return {
       ok: false,
       latencyMs: Date.now() - startedAt,
-      error: apiKeyEnv
-        ? `未检测到环境变量 ${apiKeyEnv}，且未配置直存 API Key。`
-        : '远程向量端点缺少 API Key。',
+      error: keyBlockedCrossOrigin
+        ? '端点域名已变更，出于安全考虑不会向新地址复用旧的已保存 API Key；请重新填写 API Key 或环境变量名。'
+        : apiKeyEnv
+          ? `未检测到环境变量 ${apiKeyEnv}，且未配置直存 API Key。`
+          : '远程向量端点缺少 API Key。',
     };
   }
 
@@ -779,7 +915,8 @@ async function simulateRecallAndPreInvocation(
 ) {
   const rawQuery = typeof params.query === 'string' ? params.query : '';
   const cleaned = cleanPreRecallInput(rawQuery);
-  const cwd = asOptionalString(params.cwd);
+  const rawCwd = asOptionalString(params.cwd);
+  const cwd = rawCwd ? expandHomePath(rawCwd) : undefined;
   const rawDomain = asOptionalString(params.domain);
   const domain =
     rawDomain && (MEMORY_DOMAINS as readonly string[]).includes(rawDomain)
@@ -992,7 +1129,7 @@ export async function handleControlPlaneAction(
       });
       const pendingDream = readDreamPending(service.config.vaultPath);
       const archivedCount = vaultInitialized
-        ? service.listArchivedNotes({ includePrivate: true }).length
+        ? service.listArchivedNotes({ includePrivate: false }).length
         : 0;
       const connectEnv = ctx.connectEnv ?? resolveDefaultConnectEnv(projectRoot);
       const agents = detectInstalledAgents(globalService.config, connectEnv);
@@ -1005,6 +1142,7 @@ export async function handleControlPlaneAction(
         vaultInitialized,
         defaultVaultPath: getDefaultVaultPath(),
         config: buildSanitizedConfigView(service),
+        globalConfig: buildSanitizedConfigView(globalService),
         doctor,
         hotIndex,
         dreamGate: gate,
@@ -1021,10 +1159,13 @@ export async function handleControlPlaneAction(
     }
 
     case 'create_workspace_vault': {
-      const workspacePath = asOptionalString(params.workspacePath);
-      if (!workspacePath) {
+      const rawWorkspacePath = asOptionalString(params.workspacePath);
+      if (!rawWorkspacePath) {
         throw new Error('请填写要绑定的工作区目录路径');
       }
+      const workspacePath = expandHomePath(rawWorkspacePath);
+      const rawCustomVaultPath = asOptionalString(params.vaultPath);
+      const customVaultPath = rawCustomVaultPath ? expandHomePath(rawCustomVaultPath) : undefined;
       const rawMode = asOptionalString(params.engineMode)?.toLowerCase();
       if (rawMode && !(WORKSPACE_VAULT_ENGINE_MODES as readonly string[]).includes(rawMode)) {
         throw new Error(`无效的引擎模式：${rawMode}`);
@@ -1040,7 +1181,7 @@ export async function handleControlPlaneAction(
       const res = createWorkspaceVault({
         workspacePath,
         slug: asOptionalString(params.slug),
-        vaultPath: asOptionalString(params.vaultPath),
+        vaultPath: customVaultPath,
         engineMode: rawMode as WorkspaceVaultEngineMode | undefined,
         dreamMode: rawDreamMode as WorkspaceVaultDreamMode | undefined,
         embeddingMode: rawEmbMode as WorkspaceVaultEmbeddingMode | undefined,
@@ -1110,6 +1251,8 @@ export async function handleControlPlaneAction(
         tab === 'overview' || tab === 'models' || tab === 'recall' || tab === 'archive'
           ? tab
           : undefined;
+      const lang = asOptionalString(params.lang);
+      const validLang = lang === 'zh-CN' || lang === 'en' ? lang : undefined;
       const vaultSlug = activeVaultId && activeVaultId !== 'global' ? activeVaultId : undefined;
       const baseUrl = ctx.ensureWebUiUrl ? await ctx.ensureWebUiUrl() : undefined;
       if (!baseUrl) {
@@ -1118,6 +1261,7 @@ export async function handleControlPlaneAction(
       const urlObj = new URL(baseUrl);
       if (validTab) urlObj.searchParams.set('tab', validTab);
       if (vaultSlug) urlObj.searchParams.set('vault', vaultSlug);
+      if (validLang) urlObj.searchParams.set('lang', validLang);
       const url = urlObj.toString();
       const shouldOpen = asOptionalBoolean(params.openBrowser) === true;
       const opened =
@@ -1315,19 +1459,21 @@ export async function handleControlPlaneAction(
     case 'restore_archive': {
       const target = asOptionalString(params.target);
       if (!target) throw new Error('Missing target archived note');
-      const restored = service.restoreArchivedNote(target, { includePrivate: true });
+      const includePrivate = asOptionalBoolean(params.includePrivate) ?? false;
+      const restored = service.restoreArchivedNote(target, { includePrivate });
       return { restored };
     }
 
     case 'delete_note': {
       const target = asOptionalString(params.target);
       if (!target) throw new Error('Missing target note');
+      const includePrivate = asOptionalBoolean(params.includePrivate) ?? false;
       const deleted = service.deleteMemory({
         target,
         mode: 'permanent',
         reason: 'Deleted from Obsidiary Control Plane',
         sourceAgent: 'console',
-        includePrivate: true,
+        includePrivate,
       });
       return { deleted };
     }
@@ -1364,7 +1510,8 @@ export async function handleControlPlaneAction(
       if (id === undefined || (side !== 'before' && side !== 'after')) {
         throw new Error('Missing revision id or valid side ("before" | "after")');
       }
-      return service.restoreHistoryRevision(Math.floor(id), side, { includePrivate: true });
+      const includePrivate = asOptionalBoolean(params.includePrivate) ?? false;
+      return service.restoreHistoryRevision(Math.floor(id), side, { includePrivate });
     }
 
     case 'prune_history': {
@@ -1390,13 +1537,15 @@ export async function handleControlPlaneAction(
 
     case 'list_git_history': {
       const limit = asOptionalNumber(params.limit) ?? 30;
-      return listVaultGitHistory(service.config.vaultPath, limit);
+      const includePrivate = asOptionalBoolean(params.includePrivate) ?? false;
+      return listVaultGitHistory(service.config.vaultPath, limit, { includePrivate });
     }
 
     case 'git_commit_detail': {
       const hash = asOptionalString(params.hash);
       if (!hash) throw new Error('Missing Git commit hash');
-      return getVaultGitCommitDetail(service.config.vaultPath, hash);
+      const includePrivate = asOptionalBoolean(params.includePrivate) ?? false;
+      return getVaultGitCommitDetail(service.config.vaultPath, hash, { includePrivate });
     }
 
     case 'git_restore_file': {
@@ -1405,7 +1554,10 @@ export async function handleControlPlaneAction(
       if (!hash || !relPath) {
         throw new Error('Missing hash or relPath for Git restore');
       }
-      const restored = await restoreVaultFileFromGit(service.config, hash, relPath);
+      const includePrivate = asOptionalBoolean(params.includePrivate) ?? false;
+      const restored = await restoreVaultFileFromGit(service.config, hash, relPath, {
+        includePrivate,
+      });
       service.ensureSynced(false);
       service.refreshHotIndex({ forceWrite: true });
       const snapshotRev = tryGitSnapshot(

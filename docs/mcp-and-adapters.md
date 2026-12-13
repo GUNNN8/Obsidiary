@@ -9,10 +9,10 @@ Every read/write/search tool supports optional `vault`, `cwd`, and `cross_worksp
 | Tool | Purpose | Key Parameters |
 |---|---|---|
 | `memory_bootstrap` | Returns session hot index (`MEMORY.md` + `cwd`-matched project context + active principles; dual-column when inside a bound Workspace Vault) | `cwd?`, `domain?`, `vault?`, `cross_workspace?` |
-| `memory_recall` | Hybrid retrieval (CJK BM25 + Trigram + V2 Vector + HippoRAG PPR + ACT-R), returning compact snippets & graph provenance | `query`, `cwd?`, `domain?`, `project?`, `types?`, `depth?(0-2)`, `limit?(1-20)`, `as_of?`, `include_archived?`, `vault?`, `cross_workspace?` |
+| `memory_recall` | Hybrid retrieval (CJK BM25 + Trigram + V2 Vector + HippoRAG PPR + ACT-R), returning compact snippets & graph provenance; explicit `domain` and `project` filters remain strictly enforced even with PPR multi-hop enabled (`depth >= 1`) | `query`, `cwd?`, `domain?`, `project?`, `types?`, `depth?(0-2)`, `limit?(1-20)`, `as_of?`, `include_archived?`, `vault?`, `cross_workspace?` |
 | `memory_read` | Reads 1–6 full notes with observations, `contentHash`, outgoing links, and backlinks (supports mixed `memory://@<slug>/...` and global `memory://...` in one call) | `targets[]`, `vault?`, `cwd?`, `cross_workspace?` |
 | `memory_save` | Creates or safely merges long-term memory (`upsert` / `append` / `create` / `overwrite`). **Safe-by-Default**: shrinking `content` on existing evergreen/multi-item notes auto-merges losslessly instead of overwriting | `title`, `content?`, `observations?`, `why?`, `how_to_apply?`, `context?`, `type`, `domain`, `project?`, `workspace_paths?`, `anchors?`, `summary?`, `tags?`, `relations?`, `visibility?`, `pinned?`, `confidence?`, `mode?`, `source_agent?`, `vault?`, `cwd?`, `cross_workspace?` |
-| `memory_update` | Updates an existing note or performs bi-temporal `supersede` (sets `valid_until` and archives immediately to `90-Archive/`). Supports surgical edits (`append_content`, `find_text`+`replace_text`, `section_heading`+`section_content`), CAS (`expected_content_hash`), and Evergreen Shrink Guard (`allow_shrink`) | `target`, `content?`, `append_content?`, `find_text?`, `replace_text?`, `expected_replacements?`, `section_heading?`, `section_content?`, `allow_shrink?`, `summary?`, `context?`, `expected_content_hash?`, `tags?`, `status?`, `visibility?`, `pinned?`, `verified?`, `superseded_by?`, `valid_until?`, `source_agent?`, `vault?`, `cwd?`, `cross_workspace?` |
+| `memory_update` | Updates an existing note or performs bi-temporal `supersede` (sets `valid_until` and archives immediately to `90-Archive/`). Supports surgical edits (`append_content`, `find_text`+`replace_text`, `section_heading`+`section_content`), CAS (`expected_content_hash`), and Evergreen Shrink Guard (`allow_shrink`) | `target`, `title?`, `content?`, `append_content?`, `find_text?`, `replace_text?`, `expected_replacements?`, `section_heading?`, `section_content?`, `allow_shrink?`, `summary?`, `context?`, `anchors?`, `confidence?`, `expected_content_hash?`, `tags?`, `status?`, `visibility?`, `pinned?`, `verified?`, `superseded_by?`, `valid_until?`, `source_agent?`, `vault?`, `cwd?`, `cross_workspace?` |
 | `memory_merge` | True deduplication (`MERGE`): merges unique observations, tags, anchors, and relations from `loser` into `winner` with optional dual CAS hashes, then deletes `loser` (backed up in `history.sqlite`, zero `90-Archive/` clutter) | `winner`, `loser`, `add_observations?`, `summary?`, `expected_winner_hash?`, `expected_loser_hash?`, `source_agent?`, `vault?`, `cwd?`, `cross_workspace?` |
 | `memory_delete` | Permanently deletes (default) or archives (`mode: "archive"`) a memory note in one step with snapshot backup | `target`, `mode?("permanent"\|"archive")`, `reason?`, `source_agent?`, `vault?`, `cwd?`, `cross_workspace?` |
 | `memory_link` | Adds or removes typed semantic edges between two notes and syncs YAML + body `[[wikilinks]]` | `from`, `to`, `relation_type`, `action?("add"\|"remove")`, `source_agent?`, `vault?`, `cwd?`, `cross_workspace?` |
@@ -20,36 +20,45 @@ Every read/write/search tool supports optional `vault`, `cwd`, and `cross_worksp
 | `memory_log` | Appends a quick episodic entry to `00-Inbox/daily/YYYY-MM-DD.md` | `content`, `domain?`, `tags?`, `source_agent?`, `vault?`, `cwd?`, `cross_workspace?` |
 | `memory_dream` | Runs Auto-Dream 2.1 gates, $O(\Delta)$ scan, L1 natural forgetting, and quota-capped `deltaBrief` generation | `apply_safe?`, `auto_forget?`, `respect_gate?`, `clear_pending?`, `scope?("incremental"\|"full")`, `min_hours?`, `min_changed?`, `max_items_per_category?`, `stale_days?`, `daily_expire_days?`, `dormant_expire_days?`, `vault?`, `cwd?`, `cross_workspace?` |
 | `memory_reindex` | Rebuilds SQLite FTS5/graph index, incremental V2 embeddings, and `MEMORY.md` (prunes orphaned `access_stats` and checkpoints WAL on `force: true`) | `force?`, `vault?`, `cwd?`, `cross_workspace?` |
-| `memory_vault_list` | Lists registered local Workspace Vaults (invoked only when user explicitly asks about workspace vaults) | *(none)* |
+| `memory_vault_list` | Lists visible registered local Workspace Vaults (hides cross-workspace `strictLock: true` vaults; invoked only when user explicitly asks about workspace vaults) | `cwd?` |
 | `memory_vault_create` | Creates & binds a 1-to-1 isolated Workspace Vault for a project directory (returns `alreadyExists: true` if already bound) | `workspace_path`, `slug?`, `vault_path?`, `engine_mode?`, `dream_mode?`, `embedding_mode?`, `strict_lock?` |
 
-> **Security Invariant**: Every MCP tool hardcodes `includePrivate = false`. Notes marked `visibility: private` or `#private` are never returned to models.
+> **Security Invariant**: Every standard MCP tool — including read, search, write, `memory_save`, `memory_update`, `memory_merge`, `memory_delete`, `memory_link`, and `memory_dream` — hardcodes `includePrivate = false`. Notes marked `visibility: private`, `tags: [private]`, `#private`, or with `private` in their filename/path (with or without YAML frontmatter) cannot be read, enumerated, modified, or declassified by models.
 
 ### 1.1 Control Plane MCP App, Prompt & Auto-Hosted Web UI
 
 - **UI Resource**: `ui://obsidiary/control-plane.html` (`text/html;profile=mcp-app`), served from single-file bundle `dist/ui/dashboard.html` with `_meta.ui` (`prefersBorder: false`, `preferredDisplayMode: "fullscreen"`).
+- **Bilingual UI (CN / EN)**: Powered by `src/ui/client/i18n.ts`, the Control Plane supports instant client-side switching between **简体中文 (`zh-CN`)** and **English (`en`)** across all four views (`Overview`, `Models`, `Recall`, `Archive`), Workspace Vault Manager, dialogs, toasts, and dynamic Dream Gate / Client Detection / Pre-Recall status strings:
+  - Precedence: `?lang=zh-CN|en` URL query override → `localStorage('obsidiary-locale')` (synced across browser tabs) → automatic browser/host language detection (`navigator.language`, falling back to `en` for non-`zh` locales);
+  - Exposed via an accessible `中 / EN` toggle group in the top header (wrapping cleanly onto a 2-row narrow header below `700px` so all 4 tabs and the language switch stay visible with zero clipping) and an `Auto / 简体中文 / English` selector in **Models → Snapshots, Sync & Appearance**;
+  - Synchronizes `<html lang="...">`, `document.title`, static modal/toast labels, and preserves unsaved form inputs across switches; `open_web_ui` forwards the active `lang` query parameter when launching the standalone Web UI from an MCP App host.
 - **Entry Tool `memory_console` & Standard Prompt `obsidiary`**:
   - `memory_console({ tab?, open_browser? })` opens or links directly to `http://127.0.0.1:4319/?tab=...`, exposing cross-host MCP App metadata (`_meta.ui.resourceUri`, `_meta["ui/resourceUri"]`, Antigravity `com.google.antigravity/ui.entrypoints`, OpenAI `_meta["openai/ui"].entrypoints`);
   - Zero-argument MCP Prompt `obsidiary` appears in host prompt pickers (e.g. Claude Desktop `+` menu) to open the Control Plane immediately.
-- **Hidden App Channel `obsidiary_app_action`**: Marked `_meta.ui.visibility = ["app"]` (invisible to LLMs) for Control Plane state, masked API key updates, connectivity probes, Recall Lab simulation, archive/snapshot restoration, and Workspace Vault management.
+- **Hidden App Channel `obsidiary_app_action`**: Internal MCP App dispatcher marked `_meta.ui.visibility = ["app"]` (invisible to LLMs) and gated by a per-session `obsidiary-app-token` injected only into `ui://obsidiary/control-plane.html` (direct model invocations without the valid session token are rejected). Handles Control Plane state, masked API key updates, connectivity probes, Recall Lab simulation, archive/snapshot restoration, and Workspace Vault management.
 - **Auto-Hosted Loopback Web UI & Relay**: `runStdioMcpServer()` silently hosts `http://127.0.0.1:4319` (`OBSIDIARY_UI_PORT`, disable with `OBSIDIARY_DISABLE_AUTO_UI=1`). If another MCP instance holds port `4319`, standby instances monitor health and seamlessly take over when the leader exits.
 - **Universal MCP Idle Dream Scheduler**: `src/mcp/idle-dream.ts` tracks writes across the 6 mutation tools and runs debounced background Auto-Dream gate checks for every connected client — including hosts without native hooks.
 
 ## 2. Cross-Shell Hook Protocol (`--vault`) & `--node-bin`
 
-All command-based hooks (Antigravity, Claude Code, OpenAI Codex CLI) use a single portable, shell-agnostic command format generated by `buildPortableNodeHookCommand()`:
+All command-based hooks (Antigravity, Claude Code, OpenAI Codex CLI) use a single portable, shell-safe command format generated by `buildPortableNodeHookCommand()`:
 
 ```text
+# POSIX (macOS / Linux): single-quoted paths prevent shell expansion
+node '<repo>/dist/<hook>.js' [--event <event>] --vault '<vaultPath>'
+
+# Windows: double-quoted paths with metacharacter validation (space-containing --node-bin uses cmd.exe /d /c call)
 node "<repo>/dist/<hook>.js" [--event <event>] --vault "<vaultPath>"
 ```
 
 - Works identically across **Windows cmd.exe**, **Windows Git Bash**, **PowerShell**, **macOS zsh**, and **Linux bash** (no OS-specific `set VAR=... &&` or inline POSIX env prefixes);
+- On POSIX (`darwin`/`linux`), path arguments are single-quoted (`'...'`) to neutralize `$(...)`, backticks, and `$VAR` expansion; on Windows (`win32`), unsafe shell metacharacters are rejected and space-containing custom `--node-bin` paths are wrapped via `cmd.exe /d /c call "<nodeBin>"` so both `cmd.exe /c` and PowerShell execute cleanly;
 - `--vault` takes higher priority than `OBSIDIARY_VAULT_PATH` while remaining 100% backward-compatible with environment overrides;
 - Pass `--node-bin <path|auto>` to `obsidiary connect` to pin a specific Node executable path (e.g. Homebrew or nvm `node` on macOS GUI clients).
 
 ## 3. First-Class Client Adapters (5 Supported Clients)
 
-All adapters are registered in `src/adapters/connect.ts`, support `--dry-run`, create `.bak-<timestamp>` backups before modifying user files, and cleanly uninstall via `obsidiary disconnect --target <client|all>`.
+All adapters are registered in `src/adapters/connect.ts`, support `--dry-run`, create `.bak-<timestamp>` backups before modifying user files, and cleanly uninstall via `obsidiary disconnect --target <client|all>`. In Claude Code and Codex matcher groups, `obsidiary connect` / `disconnect` merges or removes only Obsidiary's own hook commands without removing unrelated user hooks.
 
 ### 3.1 Antigravity (`--target antigravity`)
 Installs a self-contained native plugin bundle under `~/.gemini/config/plugins/obsidiary/`:
@@ -60,19 +69,19 @@ Installs a self-contained native plugin bundle under `~/.gemini/config/plugins/o
 - `skills/obsidiary/SKILL.md` (4-phase Auto-Dream & graph curation skill)
 
 ### 3.2 DeepSeek Harness (`--target dsh`)
-- **Global MCP**: Idempotently merges a fenced `# >>> OBSIDIARY-MCP:START/END` block into `~/.dsh/cordis.patch.yml` (preserving existing custom YAML tags such as `!!js`).
+- **Global MCP**: Idempotently merges a fenced `# >>> OBSIDIARY-MCP:START/END` block into `~/.dsh/cordis.patch.yml` (preserving existing custom YAML tags such as `!!js`, escaping YAML single-quoted paths, rejecting newline/NUL injection, and cleanly round-tripping commented empty YAML lists back to `[]`).
 - **Native Cordis Plugin Bundle (`packages/dsh-obsidiary/`)**: Automatically installed via `dsh plugin --profile <web|headless|agy-bridge> add` (with zero `@deepseek-ai/*` runtime dependencies):
   - 3 KV-cache-friendly `interpolate: false` `systemPrompt` sections (`obsidiary:protocol`, mtime-cached `obsidiary:hot-index`, real-time `workingDirectory`-aware `obsidiary:workspace-index`);
   - `agent/pre-step` dual-vault Pre-Recall as collapsible native `form: 'notice'` blocks + native `subagent` Tier 2 delegation;
   - `agent/turn-stopping` silent detached Auto-Dream (never steers foreground turns);
-  - Native left-sidebar **Obsidiary** panel (`./client` + same-origin `/obsidiary-panel/` inheriting DSH auth & CSRF, skipped automatically in `headless`/`agy-bridge` profiles) and `/obsidiary` slash command.
+  - Native left-sidebar **Obsidiary** panel (`./client` + same-origin `/obsidiary-panel/` with explicit `auth: 'required'`, loopback `Host` validation, timing-safe `X-Obsidiary-Token` CSRF, per-request CSP nonce, un-overridden `syncDshAgentsMd`/`gitAutoSnapshot` config, and a live-Web guard refusing blocking `dsh` self-mutation; skipped automatically in `headless`/`agy-bridge` profiles) and `/obsidiary` slash command.
   - *Desktop profile*: left untouched while Desktop may be running; quit DSH Desktop first and run `dsh plugin --profile desktop add "<path>/packages/dsh-obsidiary"`.
 - **Zero `AGENTS.md` Intrusion**: Automatically strips any legacy Obsidiary fence from `~/.dsh/AGENTS.md` while preserving all user text.
 - **Shared Skill**: Installed at `~/.agents/skills/obsidiary/SKILL.md` (reference-counted with Codex on uninstall).
 
 ### 3.3 Claude Code (`--target claude-code`)
 - **MCP**: Upserts `mcpServers.obsidiary` in `~/.claude.json`.
-- **Native 3 Hooks**: Registers `SessionStart`, `UserPromptSubmit`, and `Stop` in `~/.claude/settings.json` pointing to `dist/hook-claude-code.js` (with native `Agent(haiku)` Tier 2 delegation).
+- **Native 3 Hooks**: Registers `SessionStart`, `UserPromptSubmit`, and `Stop` in `~/.claude/settings.json` pointing to `dist/hook-claude-code.js` (with native `Agent(haiku)` Tier 2 delegation; merges/removes only Obsidiary's own hook commands inside matcher groups without removing unrelated user hooks).
 - **Zero `CLAUDE.md` Intrusion**: Writes standalone `~/.claude/rules/obsidiary.md` and auto-migrates/strips any legacy Obsidiary fence from `~/.claude/CLAUDE.md`.
 - **Slash Command & Skill**: Installs `~/.claude/commands/obsidiary.md` (`/obsidiary`) and `~/.claude/skills/obsidiary/SKILL.md`.
 
@@ -85,8 +94,8 @@ Installs a self-contained native plugin bundle under `~/.gemini/config/plugins/o
 - Preserves existing user keys (`preferences`, `coworkUserFilesPath`) with `.bak` backup; supports MCP tools, inline/side-panel SEP-1865 MCP App, `+` menu `obsidiary` prompt, and MCP Idle Dream.
 
 ### 3.5 OpenAI Codex CLI (`--target codex`)
-- **MCP**: Merges fenced `[mcp_servers.obsidiary]` block in `~/.codex/config.toml`.
-- **Native 3 Hooks**: Registers MatcherGroup entries (`SessionStart`, `UserPromptSubmit`, `Stop`) in `~/.codex/hooks.json` pointing to `dist/hook-codex.js`.
+- **MCP**: Merges fenced `[mcp_servers.obsidiary]` block in `~/.codex/config.toml` with `JSON.stringify` TOML string escaping and newline/NUL guards (skipping with a warning when an unmanaged `[mcp_servers.obsidiary]` table already exists outside fences).
+- **Native 3 Hooks**: Registers MatcherGroup entries (`SessionStart`, `UserPromptSubmit`, `Stop`) in `~/.codex/hooks.json` pointing to `dist/hook-codex.js` (merges/removes only Obsidiary's own hook commands inside matcher groups without removing unrelated user hooks).
   - *First-time activation*: Run `/hooks` inside Codex CLI once to trust and enable hooks.
 - **Control Plane Prompt & Skill**: Installs `~/.codex/prompts/obsidiary.md` (`/prompts:obsidiary`) and shares `~/.agents/skills/obsidiary/SKILL.md`.
 - **Zero `AGENTS.md` Intrusion**: Automatically strips any legacy Obsidiary fence from `~/.codex/AGENTS.md`.

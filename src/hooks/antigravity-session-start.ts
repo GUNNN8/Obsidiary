@@ -1,5 +1,6 @@
 import { resolveConfig } from '../config.js';
 import { buildDualVaultSessionStartData } from './session-start-core.js';
+import { readHookStdinJson } from './stdin.js';
 
 export interface AntigravitySessionStartPayload {
   conversationId?: string;
@@ -65,12 +66,7 @@ function parseCliFlag(argv: string[], flag: string): string | undefined {
 export async function runSessionStartHookCli(argv: string[] = process.argv.slice(2)): Promise<void> {
   try {
     const vaultOverride = parseCliFlag(argv, '--vault');
-    const chunks: Buffer[] = [];
-    for await (const chunk of process.stdin) {
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-    }
-    const raw = Buffer.concat(chunks).toString('utf8').trim();
-    const payload: AntigravitySessionStartPayload = raw ? JSON.parse(raw) : {};
+    const payload = await readHookStdinJson<AntigravitySessionStartPayload>();
     const out = buildSessionStartHookOutput(payload, vaultOverride);
     process.stdout.write(JSON.stringify(out));
   } catch {

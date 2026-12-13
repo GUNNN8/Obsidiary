@@ -36,11 +36,12 @@ function oneLineHook(text: string, maxLen = 128): string {
 }
 
 function formatPointerLine(row: HotIndexNoteRow): string {
-  const hook = oneLineHook(row.summary || row.title);
+  const cleanTitle = row.title.replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim();
+  const hook = oneLineHook(row.summary || cleanTitle);
   const suffix =
     row.workspacePaths.length > 0 ? ` [cwd: ${row.workspacePaths[0]}]` : '';
   const targetNoExt = row.relPath.replace(/\.md$/i, '');
-  return `- [[${targetNoExt}|${row.title}]] (\`${row.relPath}\`) — ${hook}${suffix}`;
+  return `- [[${targetNoExt}|${cleanTitle}]] (\`${row.relPath}\`) — ${hook}${suffix}`;
 }
 
 /**

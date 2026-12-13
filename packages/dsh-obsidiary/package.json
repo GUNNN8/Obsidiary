@@ -1,6 +1,6 @@
 {
   "name": "dsh-obsidiary",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Native DeepSeek Harness Cordis plugin for Obsidiary: dynamic dual-vault systemPrompt hot-index, agent/pre-step zero-turn Pre-Recall, agent/turn-stopping Auto-Dream 2.1, native left-sidebar Control Plane panel, and /obsidiary command.",
   "type": "module",

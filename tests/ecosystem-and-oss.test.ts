@@ -20,6 +20,15 @@ function createTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
+function isolateConfigEnv(dir: string): () => void {
+  const prev = process.env.OBSIDIARY_CONFIG_PATH;
+  process.env.OBSIDIARY_CONFIG_PATH = path.join(dir, 'config.json');
+  return () => {
+    if (prev === undefined) delete process.env.OBSIDIARY_CONFIG_PATH;
+    else process.env.OBSIDIARY_CONFIG_PATH = prev;
+  };
+}
+
 test('Stage 16: cross-platform default vault path avoids hardcoded drive letters and scaffolds dynamically', () => {
   const defaultPath = getDefaultVaultPath();
   assert.ok(defaultPath.endsWith('/ObsidiaryVault'), `Expected ~/ObsidiaryVault default, got ${defaultPath}`);
@@ -30,6 +39,7 @@ test('Stage 16: cross-platform default vault path avoids hardcoded drive letters
   );
 
   const tmp = createTempDir('obsidiary-s16-default-');
+  const restoreConfigEnv = isolateConfigEnv(tmp);
   const vaultPath = path.join(tmp, 'my-vault');
   try {
     const cfg = resolveConfig({
@@ -46,12 +56,14 @@ test('Stage 16: cross-platform default vault path avoids hardcoded drive letters
     assert.ok(!projRaw.includes('/Library/vault'), 'Scaffolded note must not contain legacy hardcoded vault path');
     svc.close();
   } finally {
+    restoreConfigEnv();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
 test('Stage 16/26: 5-agent auto-detection, connect, modular rule sync, and safe disconnect preserve user configs', () => {
   const tmp = createTempDir('obsidiary-s16-agents-');
+  const restoreConfigEnv = isolateConfigEnv(tmp);
   const homeDir = path.join(tmp, 'home');
   const vaultPath = path.join(tmp, 'vault');
   const claudeDesktopConfigPath = path.join(homeDir, 'ClaudeDesktop', 'claude_desktop_config.json');
@@ -172,12 +184,14 @@ test('Stage 16/26: 5-agent auto-detection, connect, modular rule sync, and safe 
     assert.equal(claudeSettingsFinal.hooks.UserPromptSubmit, undefined);
     assert.equal(claudeSettingsFinal.hooks.Stop, undefined);
   } finally {
+    restoreConfigEnv();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
 test('Stage 16: Claude Code native hook bridge handles SessionStart, calibrated UserPromptSubmit, and Stop', async () => {
   const tmp = createTempDir('obsidiary-s16-cc-hook-');
+  const restoreConfigEnv = isolateConfigEnv(tmp);
   const vaultPath = path.join(tmp, 'vault');
   try {
     const cfg = resolveConfig({
@@ -238,6 +252,7 @@ test('Stage 16: Claude Code native hook bridge handles SessionStart, calibrated 
     );
     assert.equal(spawned, false);
   } finally {
+    restoreConfigEnv();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

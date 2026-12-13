@@ -73,11 +73,18 @@ const CONFIDENCE_MULTIPLIER: Record<MemoryConfidence, number> = {
 export function resolveProjectForCwd(
   database: ObsidiaryDatabase,
   cwd?: string,
+  includePrivate = false,
 ): { project: string; noteId: string } | undefined {
   if (!cwd) return undefined;
   const normCwd = normalizeFsPath(cwd);
+  const visibilityFilter = includePrivate ? '' : "AND n.visibility != 'private'";
   const routes = database.db
-    .prepare('SELECT norm_path, project, note_id FROM workspace_routes')
+    .prepare(`
+      SELECT wr.norm_path, wr.project, wr.note_id
+      FROM workspace_routes wr
+      JOIN notes n ON n.id = wr.note_id
+      WHERE n.status = 'active' ${visibilityFilter}
+    `)
     .all() as unknown as { norm_path: string; project: string; note_id: string }[];
 
   let best: { project: string; noteId: string; len: number } | undefined;
@@ -108,22 +115,28 @@ function isBiTemporallyEligible(
   if (!includeDrafts && row.status === 'draft') return false;
   if (!includeArchived && row.status === 'archived') return false;
 
-  const asOfMs = Date.parse(asOfIso);
+  const parsedAsOfMs = Date.parse(asOfIso);
+  const validExplicitAsOf = hasExplicitAsOf && Number.isFinite(parsedAsOfMs);
+  const asOfMs = Number.isFinite(parsedAsOfMs) ? parsedAsOfMs : Date.now();
   const validFromMs = Date.parse(row.valid_from);
   const validUntilMs = row.valid_until ? Date.parse(row.valid_until) : NaN;
 
-  if (hasExplicitAsOf && Number.isFinite(asOfMs)) {
+  if (validExplicitAsOf) {
     if (Number.isFinite(validFromMs) && validFromMs > asOfMs) return false;
     if (Number.isFinite(validUntilMs) && validUntilMs < asOfMs) return false;
+    // Superseded notes lacking valid_until are only eligible at historical dates before they were updated/superseded
+    if (row.status === 'superseded' && !Number.isFinite(validUntilMs)) {
+      const updatedMs = Date.parse(row.updated);
+      if (Number.isFinite(updatedMs) && updatedMs <= asOfMs) return false;
+    }
     // Historical point-in-time query includes notes that were valid at `asOf`, even if later superseded!
     return true;
   }
 
-  // Default "now" recall excludes superseded facts and facts whose validity window has closed
+  // Default "now" recall excludes superseded facts, future-dated facts, and expired facts
   if (row.status === 'superseded') return false;
-  if (Number.isFinite(validUntilMs) && Number.isFinite(asOfMs) && validUntilMs < asOfMs) {
-    return false;
-  }
+  if (Number.isFinite(validFromMs) && validFromMs > asOfMs) return false;
+  if (Number.isFinite(validUntilMs) && validUntilMs < asOfMs) return false;
   return true;
 }
 
@@ -172,13 +185,15 @@ export async function recallMemories(
   const nowIso = formatLocalIsoTimestamp();
   const hasExplicitAsOf = Boolean(options.asOf);
   const asOfIso = options.asOf ?? nowIso;
-  const limit = Math.max(1, Math.min(30, options.limit ?? 8));
-  const depth = Math.max(0, Math.min(2, options.depth ?? 1));
+  const rawLimit = options.limit ?? 8;
+  const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(30, Math.floor(rawLimit))) : 8;
+  const rawDepth = options.depth ?? 1;
+  const depth = Number.isFinite(rawDepth) ? Math.max(0, Math.min(2, Math.floor(rawDepth))) : 1;
   const includeArchived = Boolean(options.includeArchived);
   const includeDrafts = Boolean(options.includeDrafts);
   const includePrivate = Boolean(options.includePrivate);
 
-  const matchedCwdRoute = resolveProjectForCwd(database, options.cwd);
+  const matchedCwdRoute = resolveProjectForCwd(database, options.cwd, includePrivate);
   const activeProject = options.project ?? matchedCwdRoute?.project;
 
   // Load candidate notes metadata + access stats
@@ -195,8 +210,39 @@ export async function recallMemories(
     if (!includePrivate && row.visibility === 'private') continue;
     if (!isBiTemporallyEligible(row, asOfIso, hasExplicitAsOf, includeArchived, includeDrafts)) continue;
     if (options.types && options.types.length > 0 && !options.types.includes(row.type)) continue;
+    if (options.domain && row.domain !== options.domain) continue;
+    if (options.project && row.project !== options.project) continue;
     eligibleMap.set(row.id, row);
   }
+
+  // Push eligibility filters into FTS5 & Trigram JOINs BEFORE LIMIT so archived/private/other-scope notes cannot starve results
+  const noteWhereParts: string[] = [];
+  const noteWhereParams: string[] = [];
+  if (!includePrivate) {
+    noteWhereParts.push("n.visibility != 'private'");
+  }
+  if (!includeDrafts) {
+    noteWhereParts.push("n.status != 'draft'");
+  }
+  if (!includeArchived) {
+    noteWhereParts.push("n.status != 'archived'");
+  }
+  if (!hasExplicitAsOf) {
+    noteWhereParts.push("n.status != 'superseded'");
+  }
+  if (options.types && options.types.length > 0) {
+    noteWhereParts.push(`n.type IN (${options.types.map(() => '?').join(', ')})`);
+    noteWhereParams.push(...options.types);
+  }
+  if (options.domain) {
+    noteWhereParts.push('n.domain = ?');
+    noteWhereParams.push(options.domain);
+  }
+  if (options.project) {
+    noteWhereParts.push('n.project = ?');
+    noteWhereParams.push(options.project);
+  }
+  const extraNoteWhereSql = noteWhereParts.length > 0 ? ` AND ${noteWhereParts.join(' AND ')}` : '';
 
   const trimmedQuery = options.query.trim();
   const { ftsTerms, displayKeywords } = extractQueryTerms(trimmedQuery);
@@ -210,13 +256,14 @@ export async function recallMemories(
     try {
       const ftsRows = db
         .prepare(`
-          SELECT note_id, bm25(notes_fts, 5.0, 3.0, 2.5, 2.0, 1.0) AS rank_score
+          SELECT notes_fts.note_id, bm25(notes_fts, 5.0, 3.0, 2.5, 2.0, 1.0) AS rank_score
           FROM notes_fts
-          WHERE notes_fts MATCH ?
+          JOIN notes n ON n.id = notes_fts.note_id
+          WHERE notes_fts MATCH ?${extraNoteWhereSql}
           ORDER BY rank_score ASC
           LIMIT 60
         `)
-        .all(unicodeFtsQuery) as unknown as { note_id: string; rank_score: number }[];
+        .all(unicodeFtsQuery, ...noteWhereParams) as unknown as { note_id: string; rank_score: number }[];
       let r = 1;
       for (const row of ftsRows) {
         if (!eligibleMap.has(row.note_id)) continue;
@@ -236,13 +283,14 @@ export async function recallMemories(
     try {
       const triRows = db
         .prepare(`
-          SELECT note_id, bm25(notes_trigram, 3.0, 1.0) AS rank_score
+          SELECT notes_trigram.note_id, bm25(notes_trigram, 3.0, 1.0) AS rank_score
           FROM notes_trigram
-          WHERE notes_trigram MATCH ?
+          JOIN notes n ON n.id = notes_trigram.note_id
+          WHERE notes_trigram MATCH ?${extraNoteWhereSql}
           ORDER BY rank_score ASC
           LIMIT 40
         `)
-        .all(trigramQuery) as unknown as { note_id: string; rank_score: number }[];
+        .all(trigramQuery, ...noteWhereParams) as unknown as { note_id: string; rank_score: number }[];
       let r = 1;
       for (const row of triRows) {
         if (!eligibleMap.has(row.note_id)) continue;
@@ -366,9 +414,9 @@ export async function recallMemories(
     const row = eligibleMap.get(id);
     if (!row) continue;
 
-    // Optional strict domain/project filter when caller explicitly passed domain/project
-    if (options.domain && row.domain !== options.domain && !pprRanks.has(id)) continue;
-    if (options.project && row.project !== options.project && !pprRanks.has(id)) continue;
+    // Strict domain/project filter when caller explicitly passed domain/project
+    if (options.domain && row.domain !== options.domain) continue;
+    if (options.project && row.project !== options.project) continue;
 
     const bm25R = bm25Ranks.get(id);
     const bm25ScoreVal = bm25Weights.get(id);
@@ -512,11 +560,15 @@ export async function recallMemories(
   scoredHits.sort((a, b) => b.score.finalScore - a.score.finalScore);
   const topHits = scoredHits.slice(0, limit);
 
+  const visibleIndexedCount = includePrivate
+    ? allRows.length
+    : allRows.filter((row) => row.visibility !== 'private').length;
+
   return {
     query: options.query,
     asOf: asOfIso,
     ...(activeProject ? { matchedProject: activeProject } : {}),
-    totalIndexed: allRows.length,
+    totalIndexed: visibleIndexedCount,
     hits: topHits,
   };
 }

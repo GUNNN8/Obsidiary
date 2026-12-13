@@ -352,7 +352,7 @@ export async function runEvalBenchmark(options?: {
         }
       }
 
-      // Draft & Daily isolation guard
+      // Draft & Daily isolation guard (driven generically by c.forbiddenKeys + c.isolationScope)
       let draftIsolationPass = true;
       for (const c of isoCases) {
         const res = await service.recall({
@@ -362,19 +362,25 @@ export async function runEvalBenchmark(options?: {
           includePrivate: false,
           recordAccess: false,
         });
-        if (c.id === 'ISO-01') {
-          const leaked = res.hits.some((h) => idToKey.get(h.id) === 'ephemeral-draft');
-          if (leaked) {
-            draftIsolationPass = false;
-            failures.push(`[${c.id}] draft note leaked into default recall!`);
-          }
-        } else if (c.id === 'ISO-02') {
-          const injected = res.hits.some(
-            (h) => idToKey.get(h.id) === 'ephemeral-daily' && evaluatePreRecallHit(h).eligible,
+        const forbidden = new Set(c.forbiddenKeys ?? []);
+        if (forbidden.size === 0) continue;
+        if (c.isolationScope === 'pre_recall') {
+          const leaked = res.hits.filter(
+            (h) => forbidden.has(idToKey.get(h.id) ?? '') && evaluatePreRecallHit(h).eligible,
           );
-          if (injected) {
+          if (leaked.length > 0) {
             draftIsolationPass = false;
-            failures.push(`[${c.id}] daily inbox log passed PreInvocation gate!`);
+            failures.push(
+              `[${c.id}] isolated note passed PreInvocation gate: ${leaked.map((h) => idToKey.get(h.id) ?? h.title).join(', ')}`,
+            );
+          }
+        } else {
+          const leaked = res.hits.filter((h) => forbidden.has(idToKey.get(h.id) ?? ''));
+          if (leaked.length > 0) {
+            draftIsolationPass = false;
+            failures.push(
+              `[${c.id}] isolated note leaked into default recall: ${leaked.map((h) => idToKey.get(h.id) ?? h.title).join(', ')}`,
+            );
           }
         }
       }
@@ -528,6 +534,8 @@ if (isDirectCliExecution()) {
         report.privacyLeakCount > 0 ||
         !report.draftIsolationPass ||
         !report.longNoteWindowHit ||
+        report.lexicalRecallAt3 < 0.9 ||
+        report.pprMultiHopRecallAt5 < 0.9 ||
         report.biTemporalAccuracy < 1 ||
         report.preRecallPositiveRate < 0.9 ||
         report.preRecallNegativeFpr > 0.1;

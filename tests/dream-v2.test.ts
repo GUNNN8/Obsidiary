@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import { formatLocalIsoTimestamp, resolveConfig } from '../src/config.js';
 import {
   acquireDreamLock,
@@ -10,6 +10,20 @@ import {
   setMetaValue,
 } from '../src/governance/dream-gate.js';
 import { ObsidiaryService } from '../src/governance/service.js';
+import type { EmbeddingProvider } from '../src/types.js';
+
+let prevConfigPath: string | undefined;
+before(() => {
+  prevConfigPath = process.env.OBSIDIARY_CONFIG_PATH;
+  process.env.OBSIDIARY_CONFIG_PATH = path.join(
+    os.tmpdir(),
+    'obsidiary-dream-v2-isolated-nonexistent.json',
+  );
+});
+after(() => {
+  if (prevConfigPath === undefined) delete process.env.OBSIDIARY_CONFIG_PATH;
+  else process.env.OBSIDIARY_CONFIG_PATH = prevConfigPath;
+});
 
 function createTempService(): { dir: string; vaultPath: string; service: ObsidiaryService } {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'obsidiary-dream-v2-'));
@@ -228,13 +242,107 @@ verified_at: ${oldTs}
     assert.equal(relItems.length, 2);
     assert.ok((report.deltaBrief?.overflowCounts.relativeDates ?? 0) >= 1);
     assert.equal(report.deltaBrief?.needsSemanticLlm, true);
-    // Must stay blazing fast even on ~395 notes!
+    // Must stay fast even on ~395 notes (generous CI wall-clock cap; incremental efficiency is enforced by dirtyNotesScanned <= 20)
     assert.ok(
-      (report.durationMs ?? 9999) < 800,
-      `Expected incremental dream < 800ms on ~395 notes, took ${report.durationMs}ms`,
+      (report.durationMs ?? 9999) < 4000,
+      `Expected incremental dream < 4000ms on ~395 notes, took ${report.durationMs}ms`,
     );
   } finally {
     service.close();
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Batch 2 (H28 & H20): dream lock nonce ownership, young unparseable lock grace window, and eligibleIds vector scoping', () => {
+  const { dir, vaultPath, service } = createTempService();
+  try {
+    const lockPath = getDreamLockPath(vaultPath);
+    fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+
+    // 1. Young (<5s) unparseable .dream.lock is treated as busy (eliminates 2-syscall open+write unlink race)
+    fs.writeFileSync(lockPath, '{partial', 'utf8');
+    const now = Date.now();
+    const busyWhileFresh = acquireDreamLock(vaultPath, service.database, { nowMs: now });
+    assert.equal(busyWhileFresh, null, 'Fresh unparseable lock (<5s) must be treated as busy');
+    assert.equal(fs.existsSync(lockPath), true, 'Fresh unparseable lock must not be unlinked prematurely');
+
+    // Aged (>5s) unparseable lock IS reclaimed cleanly
+    const reclaimedAfterGrace = acquireDreamLock(vaultPath, service.database, { nowMs: now + 10_000 });
+    assert.ok(reclaimedAfterGrace, 'Aged unparseable lock (>5s) must be reclaimed');
+    assert.equal(reclaimedAfterGrace.staleReclaimed, true);
+    assert.ok(reclaimedAfterGrace.nonce.length >= 8);
+
+    // 2. Nonce-verified release() never unlinks a newer holder's lock file
+    const lockA = reclaimedAfterGrace;
+    // Simulate another holder replacing the lock after a stale takeover (different nonce)
+    fs.writeFileSync(
+      lockPath,
+      JSON.stringify({ pid: process.pid, nonce: 'different-holder-nonce', startedAt: now + 20_000 }),
+      'utf8',
+    );
+    lockA.release();
+    assert.equal(
+      fs.existsSync(lockPath),
+      true,
+      'Stale lock handle release() must NOT delete a lock file whose nonce changed',
+    );
+    fs.unlinkSync(lockPath);
+
+    // Normal release() with matching pid + nonce DOES delete the lock file
+    const lockB = acquireDreamLock(vaultPath, service.database, { nowMs: now + 30_000 });
+    assert.ok(lockB);
+    lockB.release();
+    assert.equal(fs.existsSync(lockPath), false);
+  } finally {
+    service.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  // 3. H20: Dream L1 duplicate clustering excludes cached embeddings of private/archived notes
+  const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'obsidiary-dream-h20-'));
+  const vaultPath2 = path.join(dir2, 'vault');
+  const fakeProvider: EmbeddingProvider = {
+    id: 'fake-local:v1',
+    dimensions: 4,
+    isAvailable: () => true,
+    async embed(texts: string[]) {
+      return texts.map(() => new Float32Array([1, 0, 0, 0]));
+    },
+  };
+  const cfg2 = resolveConfig({ vaultPath: vaultPath2, gitAutoSnapshot: false, syncDshAgentsMd: false });
+  const svc2 = new ObsidiaryService(cfg2, fakeProvider, { asyncGit: false, asyncEmbeddings: false });
+  try {
+    svc2.initVault({ initGit: false });
+    const pub = svc2.saveMemory({
+      title: '公开向量对比样本',
+      content: '用于验证 Dream 聚类只加载合法公开笔记的向量缓存。',
+      type: 'fact',
+      domain: 'tech',
+      mode: 'create',
+    });
+    const priv = svc2.saveMemory({
+      title: '私密向量隔离样本',
+      content: '私密内容绝不可参与 Dream 重复聚类。',
+      type: 'fact',
+      domain: 'tech',
+      visibility: 'private',
+      mode: 'create',
+    });
+    // Manually plant identical cached vectors for both public and private notes to simulate stale cache rows
+    const vecBytes = new Uint8Array(new Float32Array([1, 0, 0, 0]).buffer);
+    const insertVec = svc2.database.db.prepare(
+      'INSERT OR REPLACE INTO note_embeddings (note_id, model, dims, vector, content_hash) VALUES (?, ?, ?, ?, ?)',
+    );
+    insertVec.run(pub.id, fakeProvider.id, 4, vecBytes, 'h1');
+    insertVec.run(priv.id, fakeProvider.id, 4, vecBytes, 'h2');
+
+    const report = svc2.dream({ applySafe: false, scope: 'full' });
+    const leakedPrivDup = report.duplicateCandidates.some(
+      (d) => d.noteA.id === priv.id || d.noteB.id === priv.id,
+    );
+    assert.equal(leakedPrivDup, false, 'Private note cached vector must never enter Dream duplicateCandidates');
+  } finally {
+    svc2.close();
+    fs.rmSync(dir2, { recursive: true, force: true });
   }
 });

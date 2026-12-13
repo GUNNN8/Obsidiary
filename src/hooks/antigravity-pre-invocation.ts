@@ -15,6 +15,7 @@ import {
   selectPreRecallHits,
   type PreRecallHitEvaluation,
 } from './pre-recall-core.js';
+import { readHookStdinJson } from './stdin.js';
 
 export {
   cleanPreRecallInput,
@@ -103,12 +104,7 @@ function parseCliFlag(argv: string[], flag: string): string | undefined {
 export async function runPreInvocationHookCli(argv: string[] = process.argv.slice(2)): Promise<void> {
   try {
     const vaultOverride = parseCliFlag(argv, '--vault');
-    const chunks: Buffer[] = [];
-    for await (const chunk of process.stdin) {
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-    }
-    const raw = Buffer.concat(chunks).toString('utf8').trim();
-    const payload: AntigravityPreInvocationPayload = raw ? JSON.parse(raw) : {};
+    const payload = await readHookStdinJson<AntigravityPreInvocationPayload>();
     const out = await buildPreInvocationHookOutput(payload, vaultOverride);
     process.stdout.write(JSON.stringify(out));
   } catch {

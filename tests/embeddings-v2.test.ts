@@ -10,7 +10,11 @@ import { runDreamWorker } from '../src/governance/dream-worker.js';
 import { ObsidiaryService } from '../src/governance/service.js';
 import { buildPreInvocationHookOutput } from '../src/hooks/antigravity-pre-invocation.js';
 import { buildSessionStartHookOutput } from '../src/hooks/antigravity-session-start.js';
-import { getEmbeddingCoverageStats, HttpEmbeddingProvider } from '../src/index/embeddings.js';
+import {
+  getEmbeddingCoverageStats,
+  HttpEmbeddingProvider,
+  syncNoteEmbeddings,
+} from '../src/index/embeddings.js';
 import { MemoryConflictError } from '../src/types.js';
 
 function createTempDir(prefix: string): { dir: string; vaultPath: string } {
@@ -18,91 +22,102 @@ function createTempDir(prefix: string): { dir: string; vaultPath: string } {
   return { dir, vaultPath: path.join(dir, 'vault') };
 }
 
+function isolateConfigEnv(dir: string): () => void {
+  const prev = process.env.OBSIDIARY_CONFIG_PATH;
+  process.env.OBSIDIARY_CONFIG_PATH = path.join(dir, 'config.json');
+  return () => {
+    if (prev === undefined) delete process.env.OBSIDIARY_CONFIG_PATH;
+    else process.env.OBSIDIARY_CONFIG_PATH = prev;
+  };
+}
+
 test('Part A: CAS expectedContentHash prevents stale background Dream writes from clobbering foreground edits', async () => {
   const { dir, vaultPath } = createTempDir('obsidiary-cas-');
-  const config = resolveConfig({
-    vaultPath,
-    gitAutoSnapshot: false,
-    syncDshAgentsMd: false,
-    embedding: { provider: 'none' },
-  });
-  const service = new ObsidiaryService(config, undefined, { asyncGit: false, asyncEmbeddings: false });
-  service.initVault({ initGit: false });
-
-  const saved = service.saveMemory({
-    title: 'CAS并发测试记录',
-    content: '昨天确认了网关灰度方案。',
-    type: 'fact',
-    domain: 'work',
-  });
-  const read1 = service.readNotes([saved.id]).found[0]!;
-  assert.ok(read1.contentHash && read1.contentHash.length >= 16);
-
-  // Foreground update mutates the note -> stale CAS hash MUST fail cleanly with MemoryConflictError
-  service.updateMemory({
-    target: saved.id,
-    content: '2026-12-07 前台刚改成了正式发布方案。',
-    expectedContentHash: read1.contentHash,
-  });
-  assert.throws(
-    () =>
-      service.patchMemoryObservations({
-        target: saved.id,
-        addObservations: [{ category: 'fact', text: '旧任务补丁' }],
-        expectedContentHash: read1.contentHash,
-      }),
-    (err: unknown) => err instanceof MemoryConflictError,
-  );
-
-  // Now test Dream L2 mid-flight concurrent edit via mock OpenAI server
-  const relNote = service.saveMemory({
-    title: '并发相对日期笔记',
-    content: '昨天刚压测完接口。',
-    type: 'fact',
-    domain: 'work',
-  });
-  service.close();
-
-  const server = http.createServer((req, res) => {
-    const chunks: Buffer[] = [];
-    req.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
-    req.on('end', () => {
-      const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
-        messages: { role: string; content: string }[];
-      };
-      const userMsg = parsed.messages.find((m) => m.role === 'user')?.content ?? '';
-      let reply: Record<string, unknown> = { decision: 'KEEP_SEPARATE', reason: 'noop' };
-
-      if (userMsg.includes('并发相对日期笔记') && userMsg.includes('lineNumber')) {
-        // Simulate foreground user editing the note WHILE Dream LLM HTTP call is in-flight!
-        const fgSvc = new ObsidiaryService(config, undefined, { asyncGit: false, asyncEmbeddings: false });
-        try {
-          fgSvc.updateMemory({
-            target: relNote.id,
-            content: '前台用户刚刚亲手改写的新内容，绝不可被后台覆盖。',
-          });
-        } finally {
-          fgSvc.close();
-        }
-        reply = {
-          canNormalize: true,
-          oldText: '昨天',
-          newText: '2026-12-06',
-          reason: 'convert date',
-        };
-      } else if (userMsg.includes('candidates')) {
-        reply = { links: [] };
-      }
-
-      res.writeHead(200, { 'Content-Type': 'application/json', Connection: 'close' });
-      res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(reply) } }] }));
-    });
-  });
-
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const port = (server.address() as AddressInfo).port;
-
+  const restoreConfigEnv = isolateConfigEnv(dir);
+  let server: http.Server | undefined;
   try {
+    const config = resolveConfig({
+      vaultPath,
+      gitAutoSnapshot: false,
+      syncDshAgentsMd: false,
+      embedding: { provider: 'none' },
+    });
+    const service = new ObsidiaryService(config, undefined, { asyncGit: false, asyncEmbeddings: false });
+    service.initVault({ initGit: false });
+
+    const saved = service.saveMemory({
+      title: 'CAS并发测试记录',
+      content: '昨天确认了网关灰度方案。',
+      type: 'fact',
+      domain: 'work',
+    });
+    const read1 = service.readNotes([saved.id]).found[0]!;
+    assert.ok(read1.contentHash && read1.contentHash.length >= 16);
+
+    // Foreground update mutates the note -> stale CAS hash MUST fail cleanly with MemoryConflictError
+    service.updateMemory({
+      target: saved.id,
+      content: '2026-12-07 前台刚改成了正式发布方案。',
+      expectedContentHash: read1.contentHash,
+    });
+    assert.throws(
+      () =>
+        service.patchMemoryObservations({
+          target: saved.id,
+          addObservations: [{ category: 'fact', text: '旧任务补丁' }],
+          expectedContentHash: read1.contentHash,
+        }),
+      (err: unknown) => err instanceof MemoryConflictError,
+    );
+
+    // Now test Dream L2 mid-flight concurrent edit via mock OpenAI server
+    const relNote = service.saveMemory({
+      title: '并发相对日期笔记',
+      content: '昨天刚压测完接口。',
+      type: 'fact',
+      domain: 'work',
+    });
+    service.close();
+
+    server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+      req.on('end', () => {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          messages: { role: string; content: string }[];
+        };
+        const userMsg = parsed.messages.find((m) => m.role === 'user')?.content ?? '';
+        let reply: Record<string, unknown> = { decision: 'KEEP_SEPARATE', reason: 'noop' };
+
+        if (userMsg.includes('并发相对日期笔记') && userMsg.includes('lineNumber')) {
+          // Simulate foreground user editing the note WHILE Dream LLM HTTP call is in-flight!
+          const fgSvc = new ObsidiaryService(config, undefined, { asyncGit: false, asyncEmbeddings: false });
+          try {
+            fgSvc.updateMemory({
+              target: relNote.id,
+              content: '前台用户刚刚亲手改写的新内容，绝不可被后台覆盖。',
+            });
+          } finally {
+            fgSvc.close();
+          }
+          reply = {
+            canNormalize: true,
+            oldText: '昨天',
+            newText: '2026-12-06',
+            reason: 'convert date',
+          };
+        } else if (userMsg.includes('candidates')) {
+          reply = { links: [] };
+        }
+
+        res.writeHead(200, { 'Content-Type': 'application/json', Connection: 'close' });
+        res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(reply) } }] }));
+      });
+    });
+
+    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as AddressInfo).port;
+
     const workerRes = await runDreamWorker({
       vaultPath,
       trigger: 'cas-test',
@@ -137,14 +152,18 @@ test('Part A: CAS expectedContentHash prevents stale background Dream writes fro
       verifySvc.close();
     }
   } finally {
-    server.closeAllConnections();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (server) {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server!.close(() => resolve()));
+    }
+    restoreConfigEnv();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
 test('Part A: SessionStart strips volatile MEMORY.md timestamp for byte-stable KV-cache prefix', () => {
   const { dir, vaultPath } = createTempDir('obsidiary-kv-');
+  const restoreConfigEnv = isolateConfigEnv(dir);
   const prevDisable = process.env.OBSIDIARY_DISABLE_BACKGROUND_DREAM;
   process.env.OBSIDIARY_DISABLE_BACKGROUND_DREAM = '1';
   try {
@@ -180,12 +199,14 @@ test('Part A: SessionStart strips volatile MEMORY.md timestamp for byte-stable K
   } finally {
     if (prevDisable === undefined) delete process.env.OBSIDIARY_DISABLE_BACKGROUND_DREAM;
     else process.env.OBSIDIARY_DISABLE_BACKGROUND_DREAM = prevDisable;
+    restoreConfigEnv();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
 test('V2 Ollama /api/embed supports zero-keyword semantic recall, PPR seeding, PreInvocation, and private isolation', async () => {
   const { dir, vaultPath } = createTempDir('obsidiary-v2-ollama-');
+  const restoreConfigEnv = isolateConfigEnv(dir);
   const embeddedInputs: string[] = [];
 
   const toVector = (text: string): number[] => {
@@ -335,12 +356,14 @@ test('V2 Ollama /api/embed supports zero-keyword semantic recall, PPR seeding, P
     service.close();
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    restoreConfigEnv();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
 test('V2 OpenAI /v1/embeddings powers 0ms Dream semantic duplicate detection and fails open when offline', async () => {
   const { dir, vaultPath } = createTempDir('obsidiary-v2-openai-');
+  const restoreConfigEnv = isolateConfigEnv(dir);
   let sawAuthHeader = false;
 
   const server = http.createServer((req, res) => {
@@ -457,6 +480,293 @@ test('V2 OpenAI /v1/embeddings powers 0ms Dream semantic duplicate detection and
     assert.ok(lexicalFallback.hits.some((h) => h.title === 'V2前缀-编辑器配色习惯'));
   } finally {
     offlineSvc.close();
+    restoreConfigEnv();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Security H1: visibility=local-only allows local 127.0.0.1 embedding, blocks remote cloud egress, purges stale vectors, and guards mid-flight privacy race', async () => {
+  const { dir, vaultPath } = createTempDir('obsidiary-sec-h1-embed-');
+  const restoreConfigEnv = isolateConfigEnv(dir);
+  const localInputs: string[] = [];
+
+  const localServer = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+    req.on('end', () => {
+      const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { input: string[] };
+      localInputs.push(...parsed.input);
+      const embeddings = parsed.input.map(() => [0.6, 0.8, 0.0, 0.0]);
+      res.writeHead(200, { 'Content-Type': 'application/json', Connection: 'close' });
+      res.end(JSON.stringify({ embeddings }));
+    });
+  });
+
+  await new Promise<void>((resolve) => localServer.listen(0, '127.0.0.1', resolve));
+  const localPort = (localServer.address() as AddressInfo).port;
+
+  const config = resolveConfig({
+    vaultPath,
+    gitAutoSnapshot: false,
+    syncDshAgentsMd: false,
+    history: { backend: 'off' },
+    embedding: { provider: 'none' },
+  });
+  const service = new ObsidiaryService(config, undefined, { asyncGit: false, asyncEmbeddings: false });
+  const originalFetch = globalThis.fetch;
+
+  try {
+    service.initVault({ initGit: false });
+
+    const sharedNote = service.saveMemory({
+      title: '公开共享笔记',
+      content: 'SHARED-CLOUD-SAFE-101 公开架构约定。',
+      type: 'fact',
+      domain: 'tech',
+      visibility: 'shared',
+    });
+    const localOnlyNote = service.saveMemory({
+      title: '仅限本机笔记',
+      content: 'LOCAL-ONLY-NO-CLOUD-202 本机敏感配置细节。',
+      type: 'fact',
+      domain: 'work',
+      visibility: 'local-only',
+    });
+    const privateNote = service.saveMemory({
+      title: '绝密私有笔记',
+      content: 'PRIVATE-NEVER-EMBED-303 银行密码。',
+      type: 'fact',
+      domain: 'life',
+      visibility: 'private',
+    });
+
+    // 1. Local 127.0.0.1 provider embeds BOTH shared and local-only notes, never private
+    const localProvider = new HttpEmbeddingProvider({
+      enabled: true,
+      provider: 'ollama',
+      baseUrl: `http://127.0.0.1:${localPort}`,
+      model: 'local-embed:latest',
+      minSimilarity: 0.45,
+      timeoutMs: 5000,
+      batchSize: 16,
+    });
+    assert.equal(localProvider.isLocal(), true);
+
+    const localSync = await syncNoteEmbeddings(service.database, localProvider);
+    assert.equal(localSync.errors, 0);
+    assert.equal(
+      localInputs.some((t) => t.includes('SHARED-CLOUD-SAFE-101')),
+      true,
+    );
+    assert.equal(
+      localInputs.some((t) => t.includes('LOCAL-ONLY-NO-CLOUD-202')),
+      true,
+      'Local 127.0.0.1 embedding provider MUST allow visibility=local-only notes',
+    );
+    assert.equal(
+      localInputs.some((t) => t.includes('PRIVATE-NEVER-EMBED-303')),
+      false,
+      'Private notes MUST NEVER be sent even to local embedding providers',
+    );
+    const localRow = service.database.db
+      .prepare('SELECT note_id FROM note_embeddings WHERE note_id = ?')
+      .get(localOnlyNote.id);
+    assert.ok(localRow, 'Expected local-only note vector cached after local sync');
+
+    // 2. Remote provider (non-loopback) skips local-only & private AND purges cached local-only vectors
+    const remoteInputs: string[] = [];
+    let remoteFetchCalls = 0;
+    let onRemoteEmbedHook: (() => void) | undefined;
+
+    globalThis.fetch = (async (...args: Parameters<typeof fetch>) => {
+      const [input, init] = args;
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith('https://remote-embed.example.test/')) {
+        remoteFetchCalls++;
+        const payload = JSON.parse(String(init?.body ?? '{}')) as { input: string[] };
+        remoteInputs.push(...payload.input);
+        if (onRemoteEmbedHook) {
+          const hook = onRemoteEmbedHook;
+          onRemoteEmbedHook = undefined;
+          hook();
+        }
+        const data = payload.input.map((_, index) => ({ index, embedding: [0.0, 0.6, 0.8, 0.0] }));
+        return new Response(JSON.stringify({ data }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return originalFetch(...args);
+    }) as typeof globalThis.fetch;
+
+    const remoteProvider = new HttpEmbeddingProvider({
+      enabled: true,
+      provider: 'openai',
+      baseUrl: 'https://remote-embed.example.test/v1',
+      apiKey: 'sk-remote-test',
+      model: 'text-embedding-3-small',
+      minSimilarity: 0.45,
+      timeoutMs: 5000,
+      batchSize: 16,
+    });
+    assert.equal(remoteProvider.isLocal(), false);
+
+    const remoteSync = await syncNoteEmbeddings(service.database, remoteProvider);
+    assert.equal(remoteSync.errors, 0);
+    assert.ok(remoteSync.removed >= 1, 'Switching to remote provider must purge cached local-only vectors');
+    assert.equal(
+      remoteInputs.some((t) => t.includes('SHARED-CLOUD-SAFE-101')),
+      true,
+    );
+    assert.equal(
+      remoteInputs.some((t) => t.includes('LOCAL-ONLY-NO-CLOUD-202')),
+      false,
+      'Remote provider MUST NEVER receive visibility=local-only notes',
+    );
+    assert.equal(
+      remoteInputs.some((t) => t.includes('PRIVATE-NEVER-EMBED-303')),
+      false,
+      'Remote provider MUST NEVER receive visibility=private notes',
+    );
+
+    const purgedLocalRow = service.database.db
+      .prepare('SELECT note_id FROM note_embeddings WHERE note_id = ?')
+      .get(localOnlyNote.id);
+    assert.equal(purgedLocalRow, undefined, 'Cached vector for local-only note must be purged');
+
+    const sharedRow = service.database.db
+      .prepare('SELECT note_id FROM note_embeddings WHERE note_id = ?')
+      .get(sharedNote.id);
+    assert.ok(sharedRow);
+
+    const privateRow = service.database.db
+      .prepare('SELECT note_id FROM note_embeddings WHERE note_id = ?')
+      .get(privateNote.id);
+    assert.equal(privateRow, undefined);
+
+    // 3. Empty noteIds array returns early without issuing any remote call
+    const callsBeforeEmpty = remoteFetchCalls;
+    const emptyRes = await syncNoteEmbeddings(service.database, remoteProvider, { noteIds: [] });
+    assert.equal(emptyRes.embedded, 0);
+    assert.equal(emptyRes.skipped, 0);
+    assert.equal(emptyRes.removed, 0);
+    assert.equal(remoteFetchCalls, callsBeforeEmpty);
+
+    // 4. Mid-flight race guard: if a note becomes private while embed() is in flight, no vector is written back
+    const raceNote = service.saveMemory({
+      title: '并发降级测试笔记',
+      content: 'RACE-NOTE-404 即将转为私密。',
+      type: 'fact',
+      domain: 'work',
+      visibility: 'shared',
+    });
+    onRemoteEmbedHook = () => {
+      service.database.db
+        .prepare("UPDATE notes SET visibility = 'private' WHERE id = ?")
+        .run(raceNote.id);
+    };
+    const raceSync = await syncNoteEmbeddings(service.database, remoteProvider, {
+      noteIds: [raceNote.id],
+    });
+    assert.equal(raceSync.embedded, 0);
+    const raceRow = service.database.db
+      .prepare('SELECT note_id FROM note_embeddings WHERE note_id = ?')
+      .get(raceNote.id);
+    assert.equal(raceRow, undefined, 'In-flight privacy upgrade must block vector write-back');
+  } finally {
+    globalThis.fetch = originalFetch;
+    service.close();
+    localServer.closeAllConnections();
+    await new Promise<void>((resolve) => localServer.close(() => resolve()));
+    restoreConfigEnv();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Batch 2 H20: sync.ts immediately deletes note_embeddings on delete, archive, private, superseded, draft, and force reindex', () => {
+  const { dir, vaultPath } = createTempDir('obsidiary-b2-h20-embed-');
+  const restoreConfigEnv = isolateConfigEnv(dir);
+  try {
+    const config = resolveConfig({
+      vaultPath,
+      gitAutoSnapshot: false,
+      syncDshAgentsMd: false,
+      history: { backend: 'off' },
+      embedding: { provider: 'none' },
+    });
+    const service = new ObsidiaryService(config, undefined, { asyncGit: false, asyncEmbeddings: false });
+    try {
+      service.initVault({ initGit: false });
+
+      const nDel = service.saveMemory({
+        title: 'H20 删除清理向量',
+        content: '即将被永久删除。',
+        type: 'fact',
+        domain: 'tech',
+      });
+      const nArch = service.saveMemory({
+        title: 'H20 归档清理向量',
+        content: '即将被归档。',
+        type: 'fact',
+        domain: 'tech',
+      });
+      const nPriv = service.saveMemory({
+        title: 'H20 转私密清理向量',
+        content: '即将转为私密。',
+        type: 'fact',
+        domain: 'life',
+      });
+      const nDraft = service.saveMemory({
+        title: 'H20 转草稿清理向量',
+        content: '即将转为草稿。',
+        type: 'fact',
+        domain: 'tech',
+      });
+      const nKeep = service.saveMemory({
+        title: 'H20 保留活跃向量',
+        content: '保持活跃直到强制重建索引。',
+        type: 'fact',
+        domain: 'tech',
+      });
+
+      const dummyVec = new Uint8Array(new Float32Array([1, 0, 0, 0]).buffer);
+      const insertEmb = service.database.db.prepare(
+        'INSERT OR REPLACE INTO note_embeddings (note_id, model, dims, vector, content_hash) VALUES (?, ?, ?, ?, ?)',
+      );
+      for (const n of [nDel, nArch, nPriv, nDraft, nKeep]) {
+        insertEmb.run(n.id, 'test:model', 4, dummyVec, 'hash');
+      }
+
+      const hasEmb = (id: string) =>
+        Boolean(service.database.db.prepare('SELECT 1 FROM note_embeddings WHERE note_id = ?').get(id));
+
+      // 1. Permanent delete clears note_embeddings immediately via removeSingleNoteInDb
+      service.deleteMemory({ target: nDel.id, mode: 'permanent' });
+      assert.equal(hasEmb(nDel.id), false, 'Permanent delete must remove note_embeddings');
+
+      // 2. Archive clears note_embeddings immediately via writeParsedNoteRows
+      service.updateMemory({ target: nArch.id, status: 'archived' });
+      assert.equal(hasEmb(nArch.id), false, 'Archiving note must remove note_embeddings');
+
+      // 3. Upgrade to private clears note_embeddings immediately via writeParsedNoteRows
+      service.updateMemory({ target: nPriv.id, visibility: 'private' });
+      assert.equal(hasEmb(nPriv.id), false, 'Making note private must remove note_embeddings');
+
+      // 4. Switching to draft clears note_embeddings immediately via writeParsedNoteRows
+      service.updateMemory({ target: nDraft.id, status: 'draft' });
+      assert.equal(hasEmb(nDraft.id), false, 'Switching note to draft must remove note_embeddings');
+
+      // Active note still keeps its embedding until force reindex
+      assert.equal(hasEmb(nKeep.id), true);
+
+      // 5. Force reindex clears note_embeddings
+      service.ensureSynced(true);
+      assert.equal(hasEmb(nKeep.id), false, 'Force syncVaultIndex must clear note_embeddings');
+    } finally {
+      service.close();
+    }
+  } finally {
+    restoreConfigEnv();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

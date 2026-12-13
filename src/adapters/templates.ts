@@ -5,7 +5,7 @@ export function buildAntigravityPluginJson(): string {
     {
       name: 'obsidiary',
       displayName: 'Obsidiary',
-      version: '0.1.0',
+      version: '0.1.1',
       logo: 'assets/logo.svg',
       description:
         'Obsidiary — Local-first Obsidian-backed long-term memory infrastructure with CJK+English hybrid search, HippoRAG PPR knowledge graph, bi-temporal evolution, SessionStart/PreInvocation/Stop hooks, and an interactive Control Plane MCP App.',
@@ -16,21 +16,51 @@ export function buildAntigravityPluginJson(): string {
 }
 
 export function buildAntigravityLogoSvg(): string {
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
   <defs>
-    <linearGradient id="obsidiary-bg" x1="6" y1="6" x2="58" y2="58" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#4338CA"/>
-      <stop offset="100%" stop-color="#1E1B4B"/>
+    <radialGradient id="obs-bg" cx="38%" cy="28%" r="76%">
+      <stop offset="0%" stop-color="#171226"/>
+      <stop offset="100%" stop-color="#08070D"/>
+    </radialGradient>
+    <linearGradient id="obs-left" x1="28" y1="64" x2="52" y2="22" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#110D1D"/>
+      <stop offset="100%" stop-color="#27144D"/>
     </linearGradient>
-    <linearGradient id="obsidiary-facet" x1="22" y1="14" x2="46" y2="50" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#C4B5FD"/>
-      <stop offset="100%" stop-color="#60A5FA"/>
+    <linearGradient id="obs-right" x1="52" y1="22" x2="76" y2="106" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4C1D95"/>
+      <stop offset="100%" stop-color="#160F29"/>
+    </linearGradient>
+    <linearGradient id="obs-disp" x1="34" y1="53.5" x2="75" y2="57" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.88"/>
+      <stop offset="100%" stop-color="#A78BFA" stop-opacity="0.16"/>
     </linearGradient>
   </defs>
-  <rect x="6" y="6" width="52" height="52" rx="14" fill="url(#obsidiary-bg)"/>
-  <circle cx="32" cy="32" r="16" stroke="#FFFFFF" stroke-width="5"/>
-  <polygon points="32,21 40,32 32,43 24,32" fill="url(#obsidiary-facet)"/>
-  <circle cx="46" cy="18" r="4" fill="#A5F3FC"/>
+
+  <rect x="2" y="2" width="124" height="124" rx="28" fill="url(#obs-bg)" stroke="#A78BFA" stroke-opacity="0.24" stroke-width="2"/>
+
+  <line x1="12" y1="63" x2="34" y2="53.5" stroke="#F5F3FF" stroke-width="2.5" stroke-linecap="round"/>
+
+  <polygon points="52,22 28,64 52,106" fill="url(#obs-left)"/>
+  <polygon points="52,22 76,64 52,106" fill="url(#obs-right)"/>
+  <polygon points="34,53.5 67.4,48.9 75.3,62.7" fill="url(#obs-disp)" opacity="0.46"/>
+  <line x1="52" y1="23" x2="52" y2="105" stroke="#EDE9FE" stroke-width="1.3" opacity="0.35"/>
+  <polygon points="52,22 76,64 52,106 28,64" stroke="#EDE9FE" stroke-width="2.3" stroke-linejoin="miter"/>
+
+  <line x1="67.4" y1="48.9" x2="105" y2="46" stroke="#F5F3FF" stroke-width="2.3"/>
+  <line x1="70.0" y1="53.5" x2="114" y2="61" stroke="#DDD6FE" stroke-width="2.3"/>
+  <line x1="72.6" y1="58.1" x2="103" y2="75" stroke="#A78BFA" stroke-width="2.3"/>
+  <line x1="75.3" y1="62.7" x2="112" y2="90" stroke="#7C3AED" stroke-width="2.3"/>
+
+  <g stroke="#DDD6FE" stroke-width="1.3" opacity="0.45">
+    <line x1="105" y1="46" x2="114" y2="61"/>
+    <line x1="114" y1="61" x2="103" y2="75"/>
+    <line x1="103" y1="75" x2="112" y2="90"/>
+  </g>
+
+  <polygon points="105,41.4 109.6,46 105,50.6 100.4,46" fill="#F5F3FF"/>
+  <polygon points="114,55.5 119.5,61 114,66.5 108.5,61" fill="#DDD6FE"/>
+  <polygon points="103,70.4 107.6,75 103,79.6 98.4,75" fill="#A78BFA"/>
+  <polygon points="112,85.7 116.3,90 112,94.3 107.7,90" fill="#7C3AED"/>
 </svg>
 `;
 }
@@ -39,6 +69,28 @@ function assertNoNewline(label: string, value: string): void {
   if (/[\r\n]/.test(value)) {
     throw new Error(`Invalid ${label}: newline characters are not allowed`);
   }
+  if (value.includes('\0')) {
+    throw new Error(`Invalid ${label}: NUL characters are not allowed`);
+  }
+}
+
+const WIN32_UNSAFE_SHELL_CHARS_RE = /["$`%!\r\n\0]/;
+
+function assertSafeWin32ShellArg(label: string, value: string): void {
+  assertNoNewline(label, value);
+  if (WIN32_UNSAFE_SHELL_CHARS_RE.test(value)) {
+    throw new Error(
+      `Invalid ${label}: unsafe Windows shell metacharacters (" $ \` % !) are not allowed`,
+    );
+  }
+}
+
+function quotePosixShellArg(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+function escapeYamlSingleQuoted(value: string): string {
+  return value.replace(/'/g, "''");
 }
 
 export function normalizeNodeBin(nodeBin?: string): string {
@@ -47,10 +99,22 @@ export function normalizeNodeBin(nodeBin?: string): string {
   return clean === 'node' ? 'node' : toForwardSlash(clean);
 }
 
-function formatNodeBinForShell(nodeBin?: string): string {
+export function formatNodeBinForShell(
+  nodeBin?: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
   const norm = normalizeNodeBin(nodeBin);
   if (norm === 'node') return 'node';
-  return `"${norm.replace(/"/g, '\\"')}"`;
+  if (platform !== 'win32') {
+    return quotePosixShellArg(norm);
+  }
+  assertSafeWin32ShellArg('nodeBin', norm);
+  // Avoid bare leading double-quoted executable paths with spaces on Windows,
+  // which break under both `powershell.exe -Command` and raw `cmd.exe /c`.
+  if (/\s/.test(norm)) {
+    return `cmd.exe /d /c call "${norm}"`;
+  }
+  return `"${norm}"`;
 }
 
 export function buildAntigravityMcpConfig(params: {
@@ -82,21 +146,25 @@ export function buildAntigravityHooksJson(params: {
   stopHookEntryJs: string;
   vaultPath: string;
   nodeBin?: string;
+  platform?: NodeJS.Platform;
 }): string {
   const sessionCmd = buildPortableNodeHookCommand({
     entryJs: params.hookEntryJs,
     vaultPath: params.vaultPath,
     nodeBin: params.nodeBin,
+    platform: params.platform,
   });
   const preInvokeCmd = buildPortableNodeHookCommand({
     entryJs: params.preInvokeHookEntryJs,
     vaultPath: params.vaultPath,
     nodeBin: params.nodeBin,
+    platform: params.platform,
   });
   const stopCmd = buildPortableNodeHookCommand({
     entryJs: params.stopHookEntryJs,
     vaultPath: params.vaultPath,
     nodeBin: params.nodeBin,
+    platform: params.platform,
   });
 
   return JSON.stringify(
@@ -223,13 +291,15 @@ export function buildDshCordisPatchBlock(params: {
   vaultPath: string;
   nodeBin?: string;
 }): string {
+  assertNoNewline('mcpEntryJs', params.mcpEntryJs);
+  assertNoNewline('vaultPath', params.vaultPath);
   const mcpPath = toForwardSlash(params.mcpEntryJs);
   const vaultPath = toForwardSlash(params.vaultPath);
   const nodeBin = normalizeNodeBin(params.nodeBin);
   const commandLine =
     nodeBin === 'node'
       ? '        command: node'
-      : `        command: '${nodeBin.replace(/'/g, "''")}'`;
+      : `        command: '${escapeYamlSingleQuoted(nodeBin)}'`;
   return [
     DSH_CORDIS_FENCE_START,
     '- insert:',
@@ -240,9 +310,9 @@ export function buildDshCordisPatchBlock(params: {
     '        transport: stdio',
     commandLine,
     '        args:',
-    `          - '${mcpPath}'`,
+    `          - '${escapeYamlSingleQuoted(mcpPath)}'`,
     '        env:',
-    `          OBSIDIARY_VAULT_PATH: '${vaultPath}'`,
+    `          OBSIDIARY_VAULT_PATH: '${escapeYamlSingleQuoted(vaultPath)}'`,
     DSH_CORDIS_FENCE_END,
   ].join('\n');
 }
@@ -255,17 +325,19 @@ export function buildCodexTomlBlock(params: {
   vaultPath: string;
   nodeBin?: string;
 }): string {
+  assertNoNewline('mcpEntryJs', params.mcpEntryJs);
+  assertNoNewline('vaultPath', params.vaultPath);
   const mcpPath = toForwardSlash(params.mcpEntryJs);
   const vaultPath = toForwardSlash(params.vaultPath);
-  const nodeBin = normalizeNodeBin(params.nodeBin).replace(/"/g, '\\"');
+  const nodeBin = normalizeNodeBin(params.nodeBin);
   return [
     CODEX_TOML_FENCE_START,
     '[mcp_servers.obsidiary]',
-    `command = "${nodeBin}"`,
-    `args = ["${mcpPath}"]`,
+    `command = ${JSON.stringify(nodeBin)}`,
+    `args = [${JSON.stringify(mcpPath)}]`,
     '',
     '[mcp_servers.obsidiary.env]',
-    `OBSIDIARY_VAULT_PATH = "${vaultPath}"`,
+    `OBSIDIARY_VAULT_PATH = ${JSON.stringify(vaultPath)}`,
     CODEX_TOML_FENCE_END,
   ].join('\n');
 }
@@ -275,18 +347,36 @@ export function buildPortableNodeHookCommand(params: {
   event?: string;
   vaultPath: string;
   nodeBin?: string;
+  platform?: NodeJS.Platform;
 }): string {
+  const platform = params.platform ?? process.platform;
   assertNoNewline('entryJs', params.entryJs);
   assertNoNewline('vaultPath', params.vaultPath);
   if (params.event !== undefined) {
     assertNoNewline('event', params.event);
+    if (!/^[a-zA-Z0-9._-]+$/.test(params.event)) {
+      throw new Error(`Invalid event: ${params.event}`);
+    }
   }
-  const nodeCmd = formatNodeBinForShell(params.nodeBin);
+  const nodeCmd = formatNodeBinForShell(params.nodeBin, platform);
   const hookPath = toForwardSlash(params.entryJs);
   const vaultPath = toForwardSlash(params.vaultPath);
+
+  let quotedHookPath: string;
+  let quotedVaultPath: string;
+  if (platform !== 'win32') {
+    quotedHookPath = quotePosixShellArg(hookPath);
+    quotedVaultPath = quotePosixShellArg(vaultPath);
+  } else {
+    assertSafeWin32ShellArg('entryJs', hookPath);
+    assertSafeWin32ShellArg('vaultPath', vaultPath);
+    quotedHookPath = `"${hookPath}"`;
+    quotedVaultPath = `"${vaultPath}"`;
+  }
+
   return params.event
-    ? `${nodeCmd} "${hookPath}" --event ${params.event} --vault "${vaultPath}"`
-    : `${nodeCmd} "${hookPath}" --vault "${vaultPath}"`;
+    ? `${nodeCmd} ${quotedHookPath} --event ${params.event} --vault ${quotedVaultPath}`
+    : `${nodeCmd} ${quotedHookPath} --vault ${quotedVaultPath}`;
 }
 
 export function buildClaudeCodeHookCommand(params: {
@@ -294,12 +384,14 @@ export function buildClaudeCodeHookCommand(params: {
   vaultPath: string;
   event: 'session-start' | 'user-prompt-submit' | 'stop';
   nodeBin?: string;
+  platform?: NodeJS.Platform;
 }): string {
   return buildPortableNodeHookCommand({
     entryJs: params.claudeHookEntryJs,
     event: params.event,
     vaultPath: params.vaultPath,
     nodeBin: params.nodeBin,
+    platform: params.platform,
   });
 }
 
