@@ -412,16 +412,28 @@ test('Cross-platform: portable --vault hooks, --node-bin propagation, newline gu
 
   try {
     // 1. Portable hook commands never use Windows `set ... &&` or POSIX inline env prefix
-    const claudeCmd = buildClaudeCodeHookCommand({
+    const claudeCmdWin = buildClaudeCodeHookCommand({
       claudeHookEntryJs: 'C:\\Apps\\Obsidiary\\dist\\hook-claude-code.js',
       vaultPath: 'C:\\Users\\Alice\\ObsidiaryVault',
       event: 'session-start',
+      platform: 'win32',
     });
     assert.equal(
-      claudeCmd,
+      claudeCmdWin,
       'node "C:/Apps/Obsidiary/dist/hook-claude-code.js" --event session-start --vault "C:/Users/Alice/ObsidiaryVault"',
     );
-    assert.ok(!claudeCmd.includes('&&') && !claudeCmd.includes('OBSIDIARY_VAULT_PATH='));
+    assert.ok(!claudeCmdWin.includes('&&') && !claudeCmdWin.includes('OBSIDIARY_VAULT_PATH='));
+
+    const claudeCmdPosix = buildClaudeCodeHookCommand({
+      claudeHookEntryJs: '/opt/obsidiary/dist/hook-claude-code.js',
+      vaultPath: '/Users/alice/ObsidiaryVault',
+      event: 'session-start',
+      platform: 'linux',
+    });
+    assert.equal(
+      claudeCmdPosix,
+      "node '/opt/obsidiary/dist/hook-claude-code.js' --event session-start --vault '/Users/alice/ObsidiaryVault'",
+    );
 
     const agyHooksRaw = buildAntigravityHooksJson({
       hookEntryJs: '/opt/obsidiary/dist/hook-session-start.js',
@@ -429,11 +441,12 @@ test('Cross-platform: portable --vault hooks, --node-bin propagation, newline gu
       stopHookEntryJs: '/opt/obsidiary/dist/hook-stop.js',
       vaultPath: '/Users/alice/ObsidiaryVault',
       nodeBin: '/opt/homebrew/bin/node',
+      platform: 'darwin',
     });
     const agyHooks = JSON.parse(agyHooksRaw) as Record<string, Record<string, { command: string }[]>>;
     assert.equal(
       agyHooks['obsidiary-session-start']?.SessionStart?.[0]?.command,
-      '"/opt/homebrew/bin/node" "/opt/obsidiary/dist/hook-session-start.js" --vault "/Users/alice/ObsidiaryVault"',
+      "'/opt/homebrew/bin/node' '/opt/obsidiary/dist/hook-session-start.js' --vault '/Users/alice/ObsidiaryVault'",
     );
     assert.ok(!agyHooksRaw.includes('&&') && !agyHooksRaw.includes('OBSIDIARY_VAULT_PATH='));
 
