@@ -5,7 +5,7 @@ export function buildAntigravityPluginJson(): string {
     {
       name: 'obsidiary',
       displayName: 'Obsidiary',
-      version: '0.1.1',
+      version: '0.2.0',
       logo: 'assets/logo.svg',
       description:
         'Obsidiary — Local-first Obsidian-backed long-term memory infrastructure with CJK+English hybrid search, HippoRAG PPR knowledge graph, bi-temporal evolution, SessionStart/PreInvocation/Stop hooks, and an interactive Control Plane MCP App.',

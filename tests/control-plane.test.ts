@@ -781,6 +781,10 @@ test('Control plane single-file dashboard embeds CN/EN bilingual switcher and ac
   assert.match(html, /galaxy-canvas/);
   assert.match(html, /graph-inspector/);
   assert.match(html, /Obsidian Galaxy Knowledge Graph/);
+  // Stage 28.2 explicit #Tags node toggle
+  assert.match(html, /data-graph-toggle="tags"/);
+  assert.match(html, /#Tags/);
+  assert.match(html, /Tag Node/);
 });
 
 test('Stage 28: get_graph_snapshot returns nodes, typed edges, mentions, and enforces private isolation', async () => {
@@ -799,6 +803,7 @@ test('Stage 28: get_graph_snapshot returns nodes, typed edges, mentions, and enf
         type: 'concept',
         summary: 'Local SQLite + PPR graph hub',
         content: 'Core engine powered by Node SQLite.',
+        tags: ['sqlite', 'knowledge-graph'],
       });
       const spoke = service.saveMemory({
         title: 'Galaxy Renderer',
@@ -807,6 +812,7 @@ test('Stage 28: get_graph_snapshot returns nodes, typed edges, mentions, and enf
         project: 'galaxy',
         summary: 'Zero-dependency Retina canvas renderer',
         content: 'Renders Graph Core Engine interactively.',
+        tags: ['knowledge-graph', 'canvas'],
         relations: [{ type: 'depends_on', target: hub.title }],
       });
       service.saveMemory({
@@ -816,6 +822,7 @@ test('Stage 28: get_graph_snapshot returns nodes, typed edges, mentions, and enf
         visibility: 'private',
         summary: 'Top secret private note',
         content: 'Must never leak into default graph snapshot.',
+        tags: ['top-secret-private-tag'],
         relations: [{ type: 'related', target: hub.title }],
       });
       const archived = service.saveMemory({
@@ -832,7 +839,7 @@ test('Stage 28: get_graph_snapshot returns nodes, typed edges, mentions, and enf
         'get_graph_snapshot',
         {},
       )) as {
-        nodes: { id: string; title: string; visibility: string; status: string }[];
+        nodes: { id: string; title: string; visibility: string; status: string; tags: string[] }[];
         edges: { srcId: string; dstId: string; relationType: string; kind: string }[];
         stats: { totalNodes: number; explicitEdges: number };
       };
@@ -840,6 +847,14 @@ test('Stage 28: get_graph_snapshot returns nodes, typed edges, mentions, and enf
       assert.ok(snap.nodes.some((n) => n.id === hub.id), 'active hub note present');
       assert.ok(snap.nodes.some((n) => n.id === spoke.id), 'active spoke note present');
       assert.ok(!snap.nodes.some((n) => n.title === 'Secret Personal Diary'), 'private note strictly excluded by default');
+      assert.ok(
+        !snap.nodes.some((n) => n.tags.includes('top-secret-private-tag')),
+        'private note tags never leak into graph snapshot',
+      );
+      assert.ok(
+        snap.nodes.find((n) => n.id === hub.id)?.tags.includes('knowledge-graph'),
+        'visible note tags preserved for #Tags toggle',
+      );
       assert.ok(!snap.nodes.some((n) => n.title === 'Deprecated v0 Layout'), 'archived note excluded by default');
       assert.ok(
         snap.edges.some((e) => e.srcId === spoke.id && e.dstId === hub.id && e.relationType === 'depends_on' && e.kind === 'explicit'),

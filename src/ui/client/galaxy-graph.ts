@@ -85,8 +85,97 @@ export const DEFAULT_DOMAIN_ENTRY: DomainPaletteEntry = {
   labelEn: 'Other',
 };
 
+export const TAG_DOMAIN_ENTRY: DomainPaletteEntry = {
+  dark: '#A7F3D0',
+  glowDark: '#67E8F9',
+  light: '#0D9488',
+  glowLight: '#14B8A6',
+  labelZh: '标签',
+  labelEn: 'Tag',
+};
+
 export function getDomainEntry(domain: string): DomainPaletteEntry {
+  if (domain === 'tag') return TAG_DOMAIN_ENTRY;
   return DOMAIN_PALETTE[domain] ?? DEFAULT_DOMAIN_ENTRY;
+}
+
+/**
+ * Pure client-side expander that synthesizes `#tag` nodes and `kind: 'tag'` edges
+ * strictly from already-sanitized visible notes (inheriting private/archive filtering
+ * with zero extra roundtrips and zero leakage of private note tags).
+ */
+export function buildGraphWithTags(
+  snapshot: GraphSnapshotView,
+  includeTags: boolean,
+): { snapshot: GraphSnapshotView; tagCount: number; tagEdgeCount: number } {
+  if (!includeTags) {
+    return { snapshot, tagCount: 0, tagEdgeCount: 0 };
+  }
+
+  const tagMap = new Map<string, { label: string; noteIds: string[] }>();
+  for (const node of snapshot.nodes) {
+    if (node.isTag) continue;
+    const seenOnNote = new Set<string>();
+    for (const raw of node.tags ?? []) {
+      const clean = String(raw ?? '').trim().replace(/^#+/, '');
+      if (!clean) continue;
+      const key = clean.toLowerCase();
+      if (seenOnNote.has(key)) continue;
+      seenOnNote.add(key);
+      let entry = tagMap.get(key);
+      if (!entry) {
+        entry = { label: clean, noteIds: [] };
+        tagMap.set(key, entry);
+      }
+      entry.noteIds.push(node.id);
+    }
+  }
+
+  if (tagMap.size === 0) {
+    return { snapshot, tagCount: 0, tagEdgeCount: 0 };
+  }
+
+  const tagNodes: GraphNodeView[] = [];
+  const tagEdges: GraphEdgeView[] = [];
+  for (const [key, entry] of tagMap.entries()) {
+    const tagId = `tag:${key}`;
+    tagNodes.push({
+      id: tagId,
+      relPath: `#${entry.label}`,
+      title: `#${entry.label}`,
+      domain: 'tag',
+      type: 'tag',
+      status: 'active',
+      visibility: 'shared',
+      pinned: false,
+      summary: '',
+      tags: [entry.label],
+      accessCount: 0,
+      hasEmbedding: false,
+      degree: entry.noteIds.length,
+      updated: '',
+      isTag: true,
+    });
+    for (const noteId of entry.noteIds) {
+      tagEdges.push({
+        srcId: noteId,
+        dstId: tagId,
+        relationType: 'tag',
+        isTyped: false,
+        kind: 'tag',
+      });
+    }
+  }
+
+  return {
+    snapshot: {
+      nodes: [...snapshot.nodes, ...tagNodes],
+      edges: [...snapshot.edges, ...tagEdges],
+      stats: snapshot.stats,
+    },
+    tagCount: tagNodes.length,
+    tagEdgeCount: tagEdges.length,
+  };
 }
 
 export function getDomainColor(domain: string, isDark: boolean): string {
@@ -388,9 +477,26 @@ export class GalaxyGraphEngine {
     }
 
     const domainOrder = Object.keys(DOMAIN_PALETTE);
-    const total = Math.max(1, snapshot.nodes.length);
+    const noteCount = Math.max(1, snapshot.nodes.filter((n) => !n.isTag).length);
 
-    this.nodes = snapshot.nodes.map((node) => {
+    // Precompute tag -> noteIds so newly revealed #tag sparks spawn smoothly near their parent notes
+    const tagParents = new Map<string, string[]>();
+    for (const e of snapshot.edges) {
+      if (e.kind === 'tag') {
+        let list = tagParents.get(e.dstId);
+        if (!list) {
+          list = [];
+          tagParents.set(e.dstId, list);
+        }
+        list.push(e.srcId);
+      }
+    }
+
+    // Pass 1: place note nodes first
+    const placedNotes = new Map<string, { x: number; y: number }>();
+    const simNodes: SimNode[] = [];
+    for (const node of snapshot.nodes) {
+      if (node.isTag) continue;
       const prev = prevPositions.get(node.id);
       const domIdx = Math.max(0, domainOrder.indexOf(node.domain));
       const sectorAngle = (domIdx / domainOrder.length) * Math.PI * 2 - Math.PI / 2;
@@ -400,9 +506,10 @@ export class GalaxyGraphEngine {
         : node.degree === 0
           ? 268 + hashSeed(node.id + ':r') * 112
           : 130 + hashSeed(node.id + ':r') * 150;
-      const spiralScale = Math.max(0.92, Math.min(1.65, Math.sqrt(total / 15)));
+      const spiralScale = Math.max(0.92, Math.min(1.65, Math.sqrt(noteCount / 15)));
       const x = prev ? prev.x : Math.cos(sectorAngle + jitterAngle) * ringRadius * spiralScale;
       const y = prev ? prev.y : Math.sin(sectorAngle + jitterAngle) * ringRadius * spiralScale;
+      placedNotes.set(node.id, { x, y });
 
       // Delicate star core sizes (3.6px leaf -> ~8.8px hub); atmospheric light halo provides ethereal presence
       const degWeight = Math.min(3.8, Math.sqrt(node.degree) * 1.28);
@@ -410,7 +517,7 @@ export class GalaxyGraphEngine {
       const pinBonus = node.pinned ? 0.8 : 0;
       const radius = Math.round((3.6 + degWeight + accessWeight + pinBonus) * 10) / 10;
 
-      return {
+      simNodes.push({
         data: node,
         x,
         y,
@@ -418,8 +525,46 @@ export class GalaxyGraphEngine {
         vy: 0,
         radius,
         phase: hashSeed(node.id + ':p') * Math.PI * 2,
-      };
-    });
+      });
+    }
+
+    // Pass 2: place virtual #tag diamond sparks gently around the centroid of their linked notes
+    for (const node of snapshot.nodes) {
+      if (!node.isTag) continue;
+      const prev = prevPositions.get(node.id);
+      let x = prev?.x ?? 0;
+      let y = prev?.y ?? 0;
+      if (!prev) {
+        const parents = tagParents.get(node.id) ?? [];
+        let sumX = 0;
+        let sumY = 0;
+        let cnt = 0;
+        for (const pid of parents) {
+          const p = placedNotes.get(pid);
+          if (p) {
+            sumX += p.x;
+            sumY += p.y;
+            cnt++;
+          }
+        }
+        const ang = hashSeed(node.id + ':ta') * Math.PI * 2;
+        const dist = cnt > 1 ? 26 + hashSeed(node.id + ':tr') * 28 : 54 + hashSeed(node.id + ':tr') * 38;
+        x = (cnt > 0 ? sumX / cnt : 0) + Math.cos(ang) * dist;
+        y = (cnt > 0 ? sumY / cnt : 0) + Math.sin(ang) * dist;
+      }
+      const radius = Math.round((2.7 + Math.min(2.0, Math.sqrt(node.degree) * 0.8)) * 10) / 10;
+      simNodes.push({
+        data: node,
+        x,
+        y,
+        vx: 0,
+        vy: 0,
+        radius,
+        phase: hashSeed(node.id + ':p') * Math.PI * 2,
+      });
+    }
+
+    this.nodes = simNodes;
 
     this.nodeById.clear();
     this.adjacency.clear();
@@ -857,12 +1002,16 @@ export class GalaxyGraphEngine {
           distSq = dx * dx + dy * dy + 1;
         }
         const dist = Math.sqrt(distSq);
-        const minDist = a.radius + b.radius + 76;
-        let force = (repulsion / distSq) * this.alpha;
+        const aTag = Boolean(a.data.isTag);
+        const bTag = Boolean(b.data.isTag);
+        const repScale = aTag && bTag ? 0.22 : aTag || bTag ? 0.48 : 1.0;
+        const padDist = aTag && bTag ? 28 : aTag || bTag ? 44 : 76;
+        const minDist = a.radius + b.radius + padDist;
+        let force = ((repulsion * repScale) / distSq) * this.alpha;
         if (dist < minDist) {
-          force += (minDist - dist) * 0.28 * this.alpha;
+          force += (minDist - dist) * (aTag || bTag ? 0.22 : 0.28) * this.alpha;
         }
-        if (a.data.domain === b.data.domain && dist > 210) {
+        if (!aTag && !bTag && a.data.domain === b.data.domain && dist > 210) {
           force -= 0.0055 * this.alpha;
         }
         const fx = (dx / dist) * force;
@@ -879,10 +1028,21 @@ export class GalaxyGraphEngine {
       const dx = edge.dst.x - edge.src.x;
       const dy = edge.dst.y - edge.src.y;
       const dist = Math.sqrt(dx * dx + dy * dy) || 1;
-      const targetLen = edge.data.kind === 'explicit'
-        ? springBase + (edge.src.radius + edge.dst.radius) * 1.5
-        : springBase * 1.48;
-      const strength = edge.data.kind === 'explicit' ? 0.054 : 0.012;
+      const isTagEdge = edge.data.kind === 'tag';
+      const targetLen = isTagEdge
+        ? edge.dst.data.degree >= 2
+          ? springBase * 0.68
+          : springBase * 0.46
+        : edge.data.kind === 'explicit'
+          ? springBase + (edge.src.radius + edge.dst.radius) * 1.5
+          : springBase * 1.48;
+      const strength = isTagEdge
+        ? edge.dst.data.degree >= 2
+          ? 0.036
+          : 0.024
+        : edge.data.kind === 'explicit'
+          ? 0.054
+          : 0.012;
       const delta = (dist - targetLen) * strength * this.alpha;
       const fx = (dx / dist) * delta;
       const fy = (dy / dist) * delta;
@@ -894,7 +1054,11 @@ export class GalaxyGraphEngine {
 
     for (const node of this.nodes) {
       if (node === this.draggedNode) continue;
-      const pull = node.data.degree === 0 ? gravity * 0.65 : gravity;
+      const pull = node.data.isTag
+        ? gravity * 0.42
+        : node.data.degree === 0
+          ? gravity * 0.65
+          : gravity;
       node.vx -= node.x * pull * this.alpha;
       node.vy -= node.y * pull * this.alpha;
 
@@ -960,12 +1124,13 @@ export class GalaxyGraphEngine {
   private isNodeMatchingSearch(node: GraphNodeView): boolean {
     if (!this.searchFilter) return true;
     const q = this.searchFilter;
+    const qTag = q.startsWith('#') ? q.slice(1) : q;
     return (
       node.title.toLowerCase().includes(q) ||
       node.relPath.toLowerCase().includes(q) ||
       node.domain.toLowerCase().includes(q) ||
       node.summary.toLowerCase().includes(q) ||
-      node.tags.some((t) => t.toLowerCase().includes(q))
+      (qTag.length > 0 && node.tags.some((t) => t.toLowerCase().includes(qTag)))
     );
   }
 
@@ -1126,18 +1291,34 @@ export class GalaxyGraphEngine {
 
     const getNodeEmphasis = (node: SimNode): number => {
       const id = node.data.id;
-      if (this.activeDomainFilter && node.data.domain !== this.activeDomainFilter) return 0.13;
+      if (this.activeDomainFilter) {
+        if (node.data.isTag) {
+          const adj = this.adjacency.get(id);
+          let touchesFiltered = false;
+          if (adj) {
+            for (const nid of adj) {
+              if (this.nodeById.get(nid)?.data.domain === this.activeDomainFilter) {
+                touchesFiltered = true;
+                break;
+              }
+            }
+          }
+          if (!touchesFiltered) return 0.1;
+          return 0.72;
+        }
+        if (node.data.domain !== this.activeDomainFilter) return 0.13;
+      }
       if (this.searchFilter && !this.isNodeMatchingSearch(node.data)) return 0.13;
       if (trace) {
         if (trace.seedIds.has(id)) return 1.0;
         if (trace.spreadIds.has(id)) return 0.96;
-        if (focusId && (id === focusId || focusNeighbors?.has(id))) return 0.68;
-        return 0.18;
+        if (focusId && (id === focusId || focusNeighbors?.has(id))) return node.data.isTag ? 0.52 : 0.68;
+        return node.data.isTag ? 0.12 : 0.18;
       }
       if (focusId) {
         if (id === focusId) return 1.0;
-        if (focusNeighbors?.has(id)) return 0.94;
-        return 0.18;
+        if (focusNeighbors?.has(id)) return node.data.isTag ? 0.88 : 0.94;
+        return node.data.isTag ? 0.13 : 0.18;
       }
       return 1.0;
     };
@@ -1159,15 +1340,36 @@ export class GalaxyGraphEngine {
       const srcEmp = getNodeEmphasis(src);
       const dstEmp = getNodeEmphasis(dst);
 
+      const isTagEdge = edge.data.kind === 'tag';
       let edgeAlpha: number;
       if (isPprEdge) {
         edgeAlpha = dark ? 0.78 : 0.74;
       } else if (isFocusEdge) {
-        edgeAlpha = edge.data.kind === 'explicit' ? (dark ? 0.7 : 0.68) : dark ? 0.45 : 0.42;
+        edgeAlpha = isTagEdge
+          ? dark
+            ? 0.56
+            : 0.52
+          : edge.data.kind === 'explicit'
+            ? dark
+              ? 0.7
+              : 0.68
+            : dark
+              ? 0.45
+              : 0.42;
       } else if (focusId || trace || hasFilter) {
-        edgeAlpha = Math.min(srcEmp, dstEmp) * (edge.data.kind === 'explicit' ? 0.28 : 0.14);
+        edgeAlpha = Math.min(srcEmp, dstEmp) * (isTagEdge ? 0.14 : edge.data.kind === 'explicit' ? 0.28 : 0.14);
       } else {
-        edgeAlpha = edge.data.kind === 'explicit' ? (dark ? 0.3 : 0.3) : dark ? 0.15 : 0.18;
+        edgeAlpha = isTagEdge
+          ? dark
+            ? 0.16
+            : 0.17
+          : edge.data.kind === 'explicit'
+            ? dark
+              ? 0.3
+              : 0.3
+            : dark
+              ? 0.15
+              : 0.18;
       }
 
       if (edgeAlpha < 0.025) continue;
@@ -1177,7 +1379,7 @@ export class GalaxyGraphEngine {
       const dist = Math.hypot(dx, dy) || 1;
       const nx = -dy / dist;
       const ny = dx / dist;
-      const bend = Math.min(34, edge.curveOffset * (dist / 160));
+      const bend = isTagEdge ? Math.min(18, edge.curveOffset * (dist / 220)) : Math.min(34, edge.curveOffset * (dist / 160));
       const cpx = (src.x + dst.x) / 2 + nx * bend;
       const cpy = (src.y + dst.y) / 2 + ny * bend;
 
@@ -1197,6 +1399,10 @@ export class GalaxyGraphEngine {
         const mentionCol = dark ? '#94A3B8' : '#64748B';
         lineGrad.addColorStop(0, hexToRgba(mentionCol, edgeAlpha * 0.85));
         lineGrad.addColorStop(1, hexToRgba(mentionCol, edgeAlpha * 0.85));
+      } else if (isTagEdge) {
+        const tagCol = dark ? '#A7F3D0' : '#0D9488';
+        lineGrad.addColorStop(0, hexToRgba(srcCol, edgeAlpha * 0.72));
+        lineGrad.addColorStop(1, hexToRgba(tagCol, edgeAlpha));
       } else {
         lineGrad.addColorStop(0, hexToRgba(srcCol, edgeAlpha));
         lineGrad.addColorStop(0.5, hexToRgba(dark ? '#E9D5FF' : srcCol, edgeAlpha * (isPprEdge ? 1.0 : 0.78)));
@@ -1204,14 +1410,16 @@ export class GalaxyGraphEngine {
       }
 
       const lw =
-        (isPprEdge ? 1.55 : isFocusEdge ? 1.35 : edge.data.kind === 'explicit' ? 0.95 : 0.75) /
+        (isPprEdge ? 1.55 : isFocusEdge ? (isTagEdge ? 1.05 : 1.35) : isTagEdge ? 0.68 : edge.data.kind === 'explicit' ? 0.95 : 0.75) /
         Math.max(0.75, Math.sqrt(this.zoom));
 
       ctx.save();
       if (dark && (isPprEdge || isFocusEdge)) {
         ctx.globalCompositeOperation = 'lighter';
       }
-      if (edge.data.kind === 'mention' || edge.data.validUntil) {
+      if (isTagEdge) {
+        ctx.setLineDash([2.2 / this.zoom, 3.8 / this.zoom]);
+      } else if (edge.data.kind === 'mention' || edge.data.validUntil) {
         ctx.setLineDash([3.5 / this.zoom, 4.5 / this.zoom]);
       }
 
@@ -1304,6 +1512,7 @@ export class GalaxyGraphEngine {
 
       // Subtle floating ghost relation caption (no heavy dark boxes colliding over clusters)
       const showEdgeCaption =
+        !isTagEdge &&
         Boolean(edge.data.relationType) &&
         (isHoverEdge || (isFocusEdge && dist >= 105 && (focusEdgeCount <= 5 || edge.data.isTyped)));
 
@@ -1330,12 +1539,18 @@ export class GalaxyGraphEngine {
       }
     }
 
-    // 4. Draw Ethereal Celestial Star Nodes (small first, hubs & selected last)
+    // 4. Draw Ethereal Celestial Star Nodes (tags first, small notes next, hubs & selected last)
     const sortedForDraw = [...this.nodes].sort((a, b) => {
-      const aPri = (a.data.id === this.selectedId ? 3 : a.data.id === this.hoveredId ? 2 : 0) * 100 + a.radius;
-      const bPri = (b.data.id === this.selectedId ? 3 : b.data.id === this.hoveredId ? 2 : 0) * 100 + b.radius;
+      const aPri =
+        (a.data.id === this.selectedId ? 4 : a.data.id === this.hoveredId ? 3 : a.data.isTag ? 0 : 1) * 100 +
+        a.radius;
+      const bPri =
+        (b.data.id === this.selectedId ? 4 : b.data.id === this.hoveredId ? 3 : b.data.isTag ? 0 : 1) * 100 +
+        b.radius;
       return aPri - bPri;
     });
+
+    const noteOnlyCount = this.nodes.filter((n) => !n.data.isTag).length;
 
     for (const node of sortedForDraw) {
       const emp = getNodeEmphasis(node);
@@ -1348,7 +1563,8 @@ export class GalaxyGraphEngine {
       const isSeed = Boolean(pprInfo?.isSeed);
       const isSpread = Boolean(pprInfo && !pprInfo.isSeed);
       const isInactive = node.data.status !== 'active';
-      const isHub = node.data.degree >= 3 || node.data.pinned;
+      const isTagNode = Boolean(node.data.isTag);
+      const isHub = !isTagNode && (node.data.degree >= 3 || node.data.pinned);
       const breath = reduced ? 1 : 0.91 + 0.09 * Math.sin(tSec * 1.25 + node.phase);
 
       ctx.save();
@@ -1359,6 +1575,43 @@ export class GalaxyGraphEngine {
       if (dark) {
         ctx.globalCompositeOperation = 'lighter';
       }
+
+      if (isTagNode) {
+        // Delicate celestial 4-point diamond spark for virtual #tag nodes
+        const auraR = node.radius * (isSelected || isHovered ? 4.4 : 3.2) * breath;
+        const auraGrad = ctx.createRadialGradient(node.x, node.y, 0, node.x, node.y, auraR);
+        auraGrad.addColorStop(0, hexToRgba(color, dark ? (isSelected || isHovered ? 0.42 : 0.24) : 0.24));
+        auraGrad.addColorStop(0.45, hexToRgba(glowTint, dark ? 0.1 : 0.08));
+        auraGrad.addColorStop(1, hexToRgba(color, 0));
+        ctx.fillStyle = auraGrad;
+        ctx.beginPath();
+        ctx.arc(node.x, node.y, auraR, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Concave 4-point starlight diamond body
+        const dOuter = node.radius * (isSelected || isHovered ? 1.55 : 1.32);
+        const dInner = dOuter * 0.36;
+        ctx.fillStyle = dark
+          ? isSelected || isHovered
+            ? '#FFFFFF'
+            : hexToRgba(color, 0.9)
+          : hexToRgba(color, isSelected || isHovered ? 0.96 : 0.84);
+        ctx.beginPath();
+        ctx.moveTo(node.x, node.y - dOuter);
+        ctx.quadraticCurveTo(node.x + dInner * 0.5, node.y - dInner * 0.5, node.x + dOuter, node.y);
+        ctx.quadraticCurveTo(node.x + dInner * 0.5, node.y + dInner * 0.5, node.x, node.y + dOuter);
+        ctx.quadraticCurveTo(node.x - dInner * 0.5, node.y + dInner * 0.5, node.x - dOuter, node.y);
+        ctx.quadraticCurveTo(node.x - dInner * 0.5, node.y - dInner * 0.5, node.x, node.y - dOuter);
+        ctx.closePath();
+        ctx.fill();
+
+        if (dark) {
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+          ctx.beginPath();
+          ctx.arc(node.x, node.y, node.radius * 0.36, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      } else {
 
       // PPR expanding aurora resonance ripples (primary selected seed gets rich twin wave; others get airy single wave)
       if ((isSeed || isSpread) && !reduced) {
@@ -1488,7 +1741,7 @@ export class GalaxyGraphEngine {
           ctx.arc(mx, my, 1.35 / Math.max(0.8, Math.sqrt(this.zoom)), 0, Math.PI * 2);
           ctx.fill();
         }
-      } else if (node.data.degree === 0) {
+      } else if (!isTagNode && node.data.degree === 0) {
         // Solitary wandering star faint dotted halo
         ctx.save();
         ctx.setLineDash([1.6, 4.2]);
@@ -1499,30 +1752,40 @@ export class GalaxyGraphEngine {
         ctx.stroke();
         ctx.restore();
       }
+      } // end !isTagNode branch
 
       ctx.restore(); // end light emission composite mode
 
       // 4B. Crisp Floating Node Title & Whisper-Light Glass PPR Micro-Tag (always standard source-over)
-      const showLabel =
-        isSelected ||
-        isHovered ||
-        Boolean(pprInfo) ||
-        (focusId && focusNeighbors?.has(id)) ||
-        (this.searchFilter && this.isNodeMatchingSearch(node.data)) ||
-        node.data.degree >= 2 ||
-        this.nodes.length <= 28 ||
-        this.zoom >= 1.05;
+      const showLabel = isTagNode
+        ? isSelected ||
+          isHovered ||
+          Boolean(focusId && focusNeighbors?.has(id)) ||
+          Boolean(this.searchFilter && this.isNodeMatchingSearch(node.data)) ||
+          (node.data.degree >= 2 && (this.nodes.length <= 80 || this.zoom >= 0.9)) ||
+          this.zoom >= 1.32
+        : isSelected ||
+          isHovered ||
+          Boolean(pprInfo) ||
+          Boolean(focusId && focusNeighbors?.has(id)) ||
+          Boolean(this.searchFilter && this.isNodeMatchingSearch(node.data)) ||
+          node.data.degree >= 2 ||
+          noteOnlyCount <= 28 ||
+          this.zoom >= 1.05;
 
       if (showLabel && emp > 0.22) {
         const fontSize = Math.max(
-          10.2,
-          (isSelected || isHovered ? 12.2 : 10.9) / Math.max(0.82, Math.sqrt(this.zoom)),
+          isTagNode ? 9.2 : 10.2,
+          (isTagNode ? (isSelected || isHovered ? 11.2 : 9.6) : isSelected || isHovered ? 12.2 : 10.9) /
+            Math.max(0.82, Math.sqrt(this.zoom)),
         );
-        ctx.font = `${isSelected || isHovered || isSeed ? 600 : 500} ${fontSize}px "Segoe UI Variable", "PingFang SC", system-ui, sans-serif`;
-        const maxChars = isSelected || isHovered ? 32 : 20;
+        ctx.font = isTagNode
+          ? `${isSelected || isHovered ? 600 : 500} ${fontSize}px ui-monospace, Consolas, monospace`
+          : `${isSelected || isHovered || isSeed ? 600 : 500} ${fontSize}px "Segoe UI Variable", "PingFang SC", system-ui, sans-serif`;
+        const maxChars = isSelected || isHovered ? 32 : isTagNode ? 18 : 20;
         const label =
           node.data.title.length > maxChars ? `${node.data.title.slice(0, maxChars - 1)}…` : node.data.title;
-        const ly = node.y + node.radius * 1.45 + fontSize * 0.95 + 5;
+        const ly = node.y + node.radius * (isTagNode ? 1.65 : 1.45) + fontSize * 0.95 + (isTagNode ? 3 : 5);
 
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
@@ -1530,13 +1793,21 @@ export class GalaxyGraphEngine {
         ctx.strokeStyle = dark ? 'rgba(6, 4, 14, 0.88)' : 'rgba(250, 249, 255, 0.94)';
         ctx.strokeText(label, node.x, ly);
 
-        ctx.fillStyle = isSelected || isHovered || isSeed
-          ? dark
-            ? '#FFFFFF'
-            : '#16112B'
-          : dark
-            ? 'rgba(238, 234, 252, 0.88)'
-            : 'rgba(24, 18, 46, 0.84)';
+        ctx.fillStyle = isTagNode
+          ? isSelected || isHovered
+            ? dark
+              ? '#D1FAE5'
+              : '#0F766E'
+            : dark
+              ? 'rgba(167, 243, 208, 0.74)'
+              : 'rgba(13, 148, 136, 0.8)'
+          : isSelected || isHovered || isSeed
+            ? dark
+              ? '#FFFFFF'
+              : '#16112B'
+            : dark
+              ? 'rgba(238, 234, 252, 0.88)'
+              : 'rgba(24, 18, 46, 0.84)';
         ctx.fillText(label, node.x, ly);
 
         // Sleek frosted-glass PPR score micro-tag (whisper-light, zero bulky solid block)

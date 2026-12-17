@@ -14,7 +14,13 @@ import {
   type UiLocale,
   type UiLocalePreference,
 } from './i18n.js';
-import { DOMAIN_PALETTE, GalaxyGraphEngine, getDomainColor, getDomainEntry } from './galaxy-graph.js';
+import {
+  buildGraphWithTags,
+  DOMAIN_PALETTE,
+  GalaxyGraphEngine,
+  getDomainColor,
+  getDomainEntry,
+} from './galaxy-graph.js';
 import { createControlPlaneTransport } from './transport.js';
 import type {
   ArchiveItemView,
@@ -105,9 +111,12 @@ const transport = {
 };
 let recallResult: RecallSimulationResponse | null = null;
 let graphSnapshot: GraphSnapshotView | null = null;
+let graphDisplaySnapshot: GraphSnapshotView | null = null;
+let graphTagCount = 0;
 let graphLoaded = false;
 let graphIncludeArchived = false;
 let graphIncludeMentions = true;
+let graphIncludeTags = false;
 let graphAnimatePulses = true;
 let graphDomainFilter: string | null = null;
 let graphSearchQuery = '';
@@ -840,6 +849,22 @@ async function loadHistoryPage(options?: {
   }
 }
 
+function rebuildGraphDisplaySnapshot(): GraphSnapshotView | null {
+  if (!graphSnapshot) {
+    graphDisplaySnapshot = null;
+    graphTagCount = 0;
+    return null;
+  }
+  const expanded = buildGraphWithTags(graphSnapshot, graphIncludeTags);
+  graphDisplaySnapshot = expanded.snapshot;
+  graphTagCount = expanded.tagCount;
+  if (graphSelectedNode) {
+    graphSelectedNode =
+      graphDisplaySnapshot.nodes.find((n) => n.id === graphSelectedNode!.id) ?? null;
+  }
+  return graphDisplaySnapshot;
+}
+
 async function loadGraphSnapshot(): Promise<void> {
   const reqSeq = ++graphRequestSeq;
   const targetVault = activeVaultId;
@@ -852,9 +877,7 @@ async function loadGraphSnapshot(): Promise<void> {
   if (reqSeq !== graphRequestSeq || targetVault !== activeVaultId) return;
   graphSnapshot = res;
   graphLoaded = true;
-  if (graphSelectedNode) {
-    graphSelectedNode = res.nodes.find((n) => n.id === graphSelectedNode!.id) ?? null;
-  }
+  rebuildGraphDisplaySnapshot();
 }
 
 function destroyGalaxyEngine(): void {
@@ -866,22 +889,76 @@ function destroyGalaxyEngine(): void {
 
 function renderGraphInspectorHtml(): string {
   const node = graphSelectedNode;
-  if (!node || !graphSnapshot) return '';
+  const activeSnap = graphDisplaySnapshot ?? graphSnapshot;
+  if (!node || !activeSnap) return '';
 
   const dark = getEffectiveColorScheme() === 'dark';
   const domEntry = getDomainEntry(node.domain);
   const domColor = getDomainColor(node.domain, dark);
   const pprInfo = galaxyEngine?.getPprScoreFor(node.id) ?? null;
 
-  const nodeMap = new Map(graphSnapshot.nodes.map((n) => [n.id, n]));
-  const outgoing = graphSnapshot.edges
-    .filter((e) => e.srcId === node.id && (e.kind === 'explicit' || graphIncludeMentions))
+  const nodeMap = new Map(activeSnap.nodes.map((n) => [n.id, n]));
+  const edgeVisible = (kind: string) =>
+    kind === 'explicit' || (kind === 'mention' && graphIncludeMentions) || (kind === 'tag' && graphIncludeTags);
+  const outgoing = activeSnap.edges
+    .filter((e) => e.srcId === node.id && edgeVisible(e.kind))
     .map((e) => ({ edge: e, peer: nodeMap.get(e.dstId) }))
     .filter((item): item is { edge: typeof item.edge; peer: GraphNodeView } => Boolean(item.peer));
-  const incoming = graphSnapshot.edges
-    .filter((e) => e.dstId === node.id && (e.kind === 'explicit' || graphIncludeMentions))
+  const incoming = activeSnap.edges
+    .filter((e) => e.dstId === node.id && edgeVisible(e.kind))
     .map((e) => ({ edge: e, peer: nodeMap.get(e.srcId) }))
     .filter((item): item is { edge: typeof item.edge; peer: GraphNodeView } => Boolean(item.peer));
+
+  if (node.isTag) {
+    return `
+      <aside class="graph-inspector" aria-label="${esc(pick('标签节点详情检视器', 'Tag Node Inspector'))}">
+        <div class="graph-inspector-head">
+          <div>
+            <div class="graph-inspector-domain">
+              <span class="legend-dot" style="background:${domColor};"></span>
+              <span>${esc(pick('标签节点 · #tag', 'Tag Node · #tag'))}</span>
+            </div>
+            <h3 class="graph-inspector-title mono">${esc(node.title)}</h3>
+          </div>
+          <button type="button" class="icon-btn" data-graph-action="close-inspector" title="${esc(pick('关闭检视器', 'Close inspector'))}" aria-label="${esc(pick('关闭', 'Close'))}">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+
+        <p class="graph-inspector-summary">${esc(
+          pick(
+            `当前可见记忆中有 ${incoming.length} 篇带有此标签，点击下方笔记可平滑飞镜聚焦。`,
+            `${incoming.length} visible note(s) carry this tag. Click any note below to focus.`,
+          ),
+        )}</p>
+
+        <div class="action-row">
+          <button type="button" class="btn btn-sm btn-primary" data-graph-focus="${esc(node.id)}">${pick('居中聚焦', 'Center')}</button>
+        </div>
+
+        ${
+          incoming.length > 0
+            ? `
+          <div>
+            <div class="graph-rel-heading">${pick(`带有此标签的笔记 (${incoming.length})`, `Tagged Notes (${incoming.length})`)}</div>
+            <div class="graph-rel-list">
+              ${incoming
+                .map(
+                  ({ peer }) => `
+                <button type="button" class="graph-rel-btn" data-graph-focus="${esc(peer.id)}">
+                  <span>${esc(peer.title)}</span>
+                  <span class="graph-rel-type">${esc(pick(getDomainEntry(peer.domain).labelZh, getDomainEntry(peer.domain).labelEn))}</span>
+                </button>`,
+                )
+                .join('')}
+            </div>
+          </div>
+        `
+            : ''
+        }
+      </aside>
+    `;
+  }
 
   return `
     <aside class="graph-inspector" aria-label="${esc(pick('节点详情检视器', 'Node Inspector'))}">
@@ -1031,6 +1108,7 @@ function updateGraphHudDom(): void {
     <span><strong>${st.totalNodes}</strong> ${pick('星体节点', 'nodes')}</span>
     <span>· <strong>${st.explicitEdges}</strong> ${pick('显式边', 'edges')}</span>
     ${graphIncludeMentions ? `<span>· <strong>${st.mentionEdges}</strong> ${pick('潜在提及', 'mentions')}</span>` : ''}
+    ${graphIncludeTags ? `<span>· <strong>${graphTagCount}</strong> ${pick('#标签', '#tags')}</span>` : ''}
     <span>· <strong>${st.orphanCount}</strong> ${pick('孤岛', 'orphans')}</span>
     ${pprBadge}
   `;
@@ -1080,6 +1158,9 @@ function renderGraphPanel(s: DashboardState): string {
         </form>
 
         <div class="graph-controls">
+          <button type="button" class="graph-toggle-chip" data-graph-toggle="tags" aria-pressed="${graphIncludeTags ? 'true' : 'false'}">
+            ${pick('#标签', '#Tags')}
+          </button>
           <button type="button" class="graph-toggle-chip" data-graph-toggle="mentions" aria-pressed="${graphIncludeMentions ? 'true' : 'false'}">
             ${pick('潜在提及', 'Mentions')}
           </button>
@@ -1145,6 +1226,10 @@ function mountGalaxyGraph(): void {
       updateGraphInspectorDom();
     },
     onDoubleClickNode: (node) => {
+      if (node.isTag) {
+        galaxyEngine?.selectAndFocusNode(node.id);
+        return;
+      }
       void transport
         .call<{ note: { title: string; relPath: string; body: string; meta: { status: string; domain: string } } }>(
           'preview_note',
@@ -1167,7 +1252,8 @@ function mountGalaxyGraph(): void {
     showMentions: graphIncludeMentions,
     animatePulses: graphAnimatePulses,
   });
-  galaxyEngine.setData(graphSnapshot, true);
+  const displaySnap = rebuildGraphDisplaySnapshot() ?? graphSnapshot;
+  galaxyEngine.setData(displaySnap, true);
   if (graphPprResult) {
     galaxyEngine.setPprTrace(graphPprResult);
   } else if (graphSelectedNode) {
@@ -3501,6 +3587,8 @@ async function switchActiveVault(nextVaultId: string): Promise<void> {
   activeVaultId = nextVaultId;
   destroyGalaxyEngine();
   graphSnapshot = null;
+  graphDisplaySnapshot = null;
+  graphTagCount = 0;
   graphLoaded = false;
   graphDomainFilter = null;
   graphSearchQuery = '';
@@ -3733,7 +3821,19 @@ function bindEvents(): void {
   document.querySelectorAll<HTMLButtonElement>('[data-graph-toggle]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const kind = btn.dataset.graphToggle;
-      if (kind === 'mentions') {
+      if (kind === 'tags') {
+        graphIncludeTags = !graphIncludeTags;
+        btn.setAttribute('aria-pressed', graphIncludeTags ? 'true' : 'false');
+        const nextSnap = rebuildGraphDisplaySnapshot();
+        if (nextSnap && galaxyEngine) {
+          galaxyEngine.setData(nextSnap, true);
+          if (graphPprResult) {
+            galaxyEngine.setPprTrace(graphPprResult);
+          }
+        }
+        updateGraphHudDom();
+        updateGraphInspectorDom();
+      } else if (kind === 'mentions') {
         graphIncludeMentions = !graphIncludeMentions;
         btn.setAttribute('aria-pressed', graphIncludeMentions ? 'true' : 'false');
         galaxyEngine?.setOptions({ showMentions: graphIncludeMentions });

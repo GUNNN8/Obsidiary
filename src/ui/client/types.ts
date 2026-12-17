@@ -345,6 +345,7 @@ export interface GraphNodeView {
   hasEmbedding: boolean;
   degree: number;
   updated: string;
+  isTag?: boolean;
 }
 
 export interface GraphEdgeView {
@@ -352,7 +353,7 @@ export interface GraphEdgeView {
   dstId: string;
   relationType: string;
   isTyped: boolean;
-  kind: 'explicit' | 'mention';
+  kind: 'explicit' | 'mention' | 'tag';
   matchCount?: number;
   validUntil?: string;
 }
