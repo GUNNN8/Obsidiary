@@ -328,3 +328,43 @@ export interface GitCommitDetailView {
   diff: string;
   diffTruncated: boolean;
 }
+
+export interface GraphNodeView {
+  id: string;
+  relPath: string;
+  title: string;
+  domain: string;
+  type: string;
+  project?: string;
+  status: string;
+  visibility: string;
+  pinned: boolean;
+  summary: string;
+  tags: string[];
+  accessCount: number;
+  hasEmbedding: boolean;
+  degree: number;
+  updated: string;
+}
+
+export interface GraphEdgeView {
+  srcId: string;
+  dstId: string;
+  relationType: string;
+  isTyped: boolean;
+  kind: 'explicit' | 'mention';
+  matchCount?: number;
+  validUntil?: string;
+}
+
+export interface GraphSnapshotView {
+  nodes: GraphNodeView[];
+  edges: GraphEdgeView[];
+  stats: {
+    totalNodes: number;
+    explicitEdges: number;
+    mentionEdges: number;
+    orphanCount: number;
+    domainCounts: Record<string, number>;
+  };
+}

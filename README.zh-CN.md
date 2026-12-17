@@ -21,6 +21,10 @@
 
 零 Docker、零重型外部图数据库、零 C++ 原生编译依赖 —— 直接基于 Node 原生内置 `node:sqlite`。
 
+<p align="center">
+  <img src="docs/media/demo-walkthrough-zh.gif" alt="Obsidiary 控制面板实机演示：黑曜石棱镜明暗切换、交互式星系知识图谱与 HippoRAG PPR 扩散脉冲、检索实验室及零 Git SQLite 快照行级回滚" width="100%" />
+</p>
+
 ## 核心亮点
 
 - **纯净 Obsidian 原生体验**：纯 Markdown + 轻量 YAML Frontmatter + `[[双链]]` + `- [category]` 语义观测。手工直接新建的无 Frontmatter 普通笔记也能宽容入库且绝不强改原文；预置 8 域彩色星系关系图谱（`graph.json`）。
@@ -36,7 +40,46 @@
   - 全 5 端对齐 Claude Auto-Memory 极简理念——Agent 识别到长期有价值的偏好、原则、环境信息与架构决策时，无需反复口头强调“记住”，直接 1 步顺手静默直写，由 **Safe-by-Default 无损合并**、**CAS 乐观锁** 与 **常青防萎缩断路器** 保底；
   - **Auto-Dream 2.1** 后台自动整理：4 道由便宜到贵的门控 + 写静默冷却 + 三层模型路由（Tier 1 独立 OpenAI 兼容 API / 本地 Ollama → Tier 2 宿主轻量级子代理 → Tier 3 手动），严格四分类（`MERGE` / `SUPERSEDE` / `COEXIST` / `KEEP_SEPARATE`）。
 - **工作区专属记忆库（Workspace Vaults）**：为任意私密或独立项目 1 对 1 绑定存放于工作区外部的物理隔离 Obsidian 仓库（`~/.obsidiary/vaults/<slug>/`），对项目 Git 零污染、非本工作区默认完全隐身、服务端双向防串台硬护栏，且支持单库独立配置 `dreamMode`（`inherit` / `host-tier2` / `local-only`）、`embeddingMode`（`inherit` / `local-only` / `off`）与 `strictLock`。
-- **多端统一可视化控制面板**：单文件前端 `dist/ui/dashboard.html`，内置 **中 / EN 双语即时切换**（自动识别浏览器语言 + 右上角手动切换），同时服务 **Antigravity / Claude Desktop 原生 SEP-1865 MCP App**、**DeepSeek Harness 左侧栏原生「Obsidiary」面板** 与 **本地 Web UI**（`http://127.0.0.1:4319`，仅监听回环地址并强制 CSRF + Origin 校验）。
+- **多端统一黑曜石棱镜控制面板 & 内置星系知识图谱**：单文件前端 `dist/ui/dashboard.html`，内置 **黑曜石深夜 / 玉石冷白** 一键明暗切换、**中 / EN 双语即时切换** 以及 **零依赖交互式黑曜石星系知识图谱**（8 域宝石节点、带流光脉冲的方向边、`entity_mentions` 潜在提及虚线、毛玻璃检视抽屉与 **HippoRAG PPR 多跳激活波纹**），同时服务 **Antigravity / Claude Desktop 原生 SEP-1865 MCP App**、**DeepSeek Harness 左侧栏原生面板** 与 **本地 Web UI**（`http://127.0.0.1:4319`）。
+
+## 实机预览
+
+> 所有实机截图均通过 `<picture>` 自动适配你的 GitHub **深色 / 浅色** 阅读主题。
+
+### 交互式黑曜石星系知识图谱（支持实时 PPR 多跳扩散激活波纹）
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/graph-zh-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/media/graph-zh-light.png" />
+  <img src="docs/media/graph-zh-dark.png" alt="Obsidiary 交互式黑曜石星系知识图谱与 PPR 实时激活脉冲及右侧毛玻璃节点检视器" width="100%" />
+</picture>
+
+### 控制面板概览 — 5 大客户端矩阵、热记忆水位仪与 Auto-Dream 四道门控
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/overview-zh-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/media/overview-zh-light.png" />
+  <img src="docs/media/overview-zh-dark.png" alt="Obsidiary 控制面板概览主视图" width="100%" />
+</picture>
+
+<details>
+<summary><strong>展开更多实机图：混合检索实验室 &amp; 零 Git SQLite 快照行级 Diff 回滚</strong></summary>
+
+#### 混合检索与自动预召回调试台
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/recall-zh-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/media/recall-zh-light.png" />
+  <img src="docs/media/recall-zh-dark.png" alt="Obsidiary 检索与自动预召回调试台" width="100%" />
+</picture>
+
+#### 双时态归档与零 Git 本地 SQLite 版本快照回滚
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/archive-zh-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/media/archive-zh-light.png" />
+  <img src="docs/media/archive-zh-dark.png" alt="Obsidiary 双时态归档与 SQLite 快照行级 Diff 回滚" width="100%" />
+</picture>
+
+</details>
 
 ## 系统架构
 

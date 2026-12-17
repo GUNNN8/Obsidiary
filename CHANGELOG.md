@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Obsidian Prism Control Plane Redesign & Persistent Light/Dark Toggle**:
+  - Replaced the generic slate/blue theme with an Obsidian Prism visual system aligned to the prism-refraction logo (deep obsidian night `#09080E` + violet highlights vs. crisp quartz paper `#F6F5FB`);
+  - Unified the double top header into a single-line frosted sticky topbar combining the dual-state prism logo, compact Vault switcher, 5-tab icon navigation, persistent sun/moon theme toggle (zero-flash atomic switch + system preference sync), bilingual `中 / EN` toggle, and refresh button;
+  - Redesigned all views away from monotonous table lists into an asymmetric Overview Bento dashboard (5-client integration matrix cards, calibrated hot-index gauges, Auto-Dream 2.1 4-stage gate pipeline, smart auto-collapsing Doctor diagnostics), card-based Recall Lab hit breakdown with score bars, and Archive cards.
+- **Built-in Interactive Obsidian Galaxy Knowledge Graph (`Graph` Tab)**:
+  - Added `ObsidiaryService.getGraphSnapshot()` and `get_graph_snapshot` Control Plane action (strictly excluding `visibility: private` notes/edges by default) plus `memory_console({ tab: "graph" })`;
+  - Built a zero-dependency Retina `<canvas>` force-directed Galaxy Graph (`src/ui/client/galaxy-graph.ts`) with 8-domain gem nodes, directional Bezier edges with animated energy pulses, toggleable `entity_mentions` dashed links, hover/select spotlight with relation labels, floating glass node inspector, and live **HippoRAG PPR multi-hop activation ripples**.
+- **Bilingual README Showcase Media (`docs/media/`)**:
+  - Added sanitized English and Chinese dark/light adaptive Control Plane screenshots (`<picture>`) and full walkthrough GIFs (`docs/media/demo-walkthrough-en.gif`, `docs/media/demo-walkthrough-zh.gif`) kept outside the npm package tarball.
+
 ## [0.1.1] - 2026-12-13
 
 ### Added

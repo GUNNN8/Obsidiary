@@ -21,6 +21,10 @@
 
 Zero Docker. Zero external graph databases. Zero native C++ build toolchains. Built on Node's built-in `node:sqlite`.
 
+<p align="center">
+  <img src="docs/media/demo-walkthrough-en.gif" alt="Obsidiary Control Plane Walkthrough: Obsidian Prism light/dark toggle, interactive Galaxy Knowledge Graph with live HippoRAG PPR ripples, Recall Lab, and zero-Git SQLite Snapshot Diff" width="100%" />
+</p>
+
 ## Why Obsidiary?
 
 - **Markdown as the Single Source of Truth**: Pure Obsidian-native Markdown + lightweight YAML Frontmatter + `[[wikilinks]]` + `- [category]` semantic observations. Plain hand-written notes without frontmatter are indexed forgivingly without rewriting your files. Pre-configured 8-domain color-coded Obsidian Graph View.
@@ -36,7 +40,46 @@ Zero Docker. Zero external graph databases. Zero native C++ build toolchains. Bu
   - Agents silently persist cross-session value (preferences, principles, architectural decisions, environment facts) with **Safe-by-Default** lossless merging, CAS optimistic locking (`expected_content_hash`), and Evergreen Shrink Guards;
   - **Auto-Dream 2.1** background consolidation with 4 cheap-to-expensive gates, write-quiescence cooldown, 3-tier model routing (Tier 1 independent OpenAI-compatible API / local Ollama → Tier 2 host lightweight subagent → Tier 3 manual), and 4-way conflict resolution (`MERGE` / `SUPERSEDE` / `COEXIST` / `KEEP_SEPARATE`).
 - **Workspace Vaults (Dual-Scope Isolation)**: Bind a dedicated, physically isolated Obsidian vault (`~/.obsidiary/vaults/<slug>/`) 1-to-1 to any sensitive or standalone project directory — invisible outside that workspace, protected by bidirectional anti-contamination guards, and configurable with independent `dreamMode` (`inherit` / `host-tier2` / `local-only`), `embeddingMode` (`inherit` / `local-only` / `off`), and `strictLock`.
-- **Multi-Surface Visual Control Plane**: One single-file UI (`dist/ui/dashboard.html`) with built-in **CN / EN (`中 / EN`) bilingual switching** (auto-detecting browser language + manual override) powers the **SEP-1865 MCP App** (Antigravity & Claude Desktop), the **DeepSeek Harness native left-sidebar panel**, and the auto-hosted **Local Web UI** (`http://127.0.0.1:4319`, loopback-only with CSRF & Origin protection).
+- **Multi-Surface Visual Control Plane & Built-in Galaxy Graph**: One single-file UI (`dist/ui/dashboard.html`) with **Obsidian Prism** dark/light themes, instant **CN / EN (`中 / EN`)** bilingual switching, and a **zero-dependency interactive Galaxy Knowledge Graph** (8-domain gem nodes, directional energy pulses, `entity_mentions` links, glass node inspector, and live HippoRAG PPR multi-hop activation ripples) — powering the **SEP-1865 MCP App** (Antigravity & Claude Desktop), the **DeepSeek Harness native left-sidebar panel**, and the auto-hosted **Local Web UI** (`http://127.0.0.1:4319`).
+
+## Screenshots
+
+> All screenshots automatically adapt to your GitHub **Dark / Light** theme.
+
+### Interactive Obsidian Galaxy Knowledge Graph (with Live PPR Activation Ripples)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/graph-en-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/media/graph-en-light.png" />
+  <img src="docs/media/graph-en-dark.png" alt="Obsidiary Interactive Galaxy Knowledge Graph with HippoRAG PPR activation ripples and Glass Node Inspector" width="100%" />
+</picture>
+
+### Control Plane Overview — 5-Client Matrix, Hot Index Gauge & Auto-Dream Gate Pipeline
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/overview-en-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/media/overview-en-light.png" />
+  <img src="docs/media/overview-en-dark.png" alt="Obsidiary Control Plane Overview with 5-client integration matrix, hot-index gauge, and Auto-Dream 2.1 gate pipeline" width="100%" />
+</picture>
+
+<details>
+<summary><strong>More Views: Hybrid Recall Lab &amp; Zero-Git SQLite Snapshot Diff Rollback</strong></summary>
+
+#### Recall & Auto Pre-Recall Lab
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/recall-en-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/media/recall-en-light.png" />
+  <img src="docs/media/recall-en-dark.png" alt="Obsidiary Hybrid Recall & Auto Pre-Recall Lab" width="100%" />
+</picture>
+
+#### Bi-Temporal Archive & Zero-Git SQLite Snapshot History
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/archive-en-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/media/archive-en-light.png" />
+  <img src="docs/media/archive-en-dark.png" alt="Obsidiary Bi-Temporal Archive & SQLite Snapshot Line Diff Rollback" width="100%" />
+</picture>
+
+</details>
 
 ## Architecture
 

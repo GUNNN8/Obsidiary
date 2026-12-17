@@ -58,6 +58,8 @@ async function buildUi() {
       if (saved === 'light' || saved === 'dark') {
         var meta = document.querySelector('meta[name="color-scheme"]');
         if (meta) meta.setAttribute('content', saved);
+        document.documentElement.dataset.theme = saved;
+        document.documentElement.style.colorScheme = saved;
       }
     } catch (_) {}
     try {

@@ -14,6 +14,7 @@ import {
   type UiLocale,
   type UiLocalePreference,
 } from './i18n.js';
+import { DOMAIN_PALETTE, GalaxyGraphEngine, getDomainColor, getDomainEntry } from './galaxy-graph.js';
 import { createControlPlaneTransport } from './transport.js';
 import type {
   ArchiveItemView,
@@ -21,6 +22,8 @@ import type {
   DreamWorkerResult,
   GitCommitDetailView,
   GitHistoryView,
+  GraphNodeView,
+  GraphSnapshotView,
   HistoryRevisionDetailView,
   HistoryRevisionView,
   HistoryStatsView,
@@ -29,7 +32,7 @@ import type {
   WorkspaceVaultSummaryView,
 } from './types.js';
 
-type NavTab = 'overview' | 'models' | 'recall' | 'archive';
+type NavTab = 'overview' | 'graph' | 'models' | 'recall' | 'archive';
 
 interface PresetOption {
   id: string;
@@ -101,6 +104,17 @@ const transport = {
   },
 };
 let recallResult: RecallSimulationResponse | null = null;
+let graphSnapshot: GraphSnapshotView | null = null;
+let graphLoaded = false;
+let graphIncludeArchived = false;
+let graphIncludeMentions = true;
+let graphAnimatePulses = true;
+let graphDomainFilter: string | null = null;
+let graphSearchQuery = '';
+let graphPprResult: RecallSimulationResponse | null = null;
+let graphSelectedNode: GraphNodeView | null = null;
+let galaxyEngine: GalaxyGraphEngine | null = null;
+let graphRequestSeq = 0;
 let archiveItems: ArchiveItemView[] = [];
 let archiveLoaded = false;
 let archiveIncludePrivate = false;
@@ -604,7 +618,15 @@ function wireValidationSync(): void {
   document.addEventListener('invalid', (e) => syncField(e.target), true);
 }
 
-// Standalone web color-scheme selector (hidden in MCP App where Antigravity owns theme)
+// Standalone web color-scheme selector (hidden in MCP App where host owns theme)
+function getSystemColorScheme(): 'light' | 'dark' {
+  try {
+    return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  } catch {
+    return 'light';
+  }
+}
+
 function getStoredColorScheme(): 'system' | 'light' | 'dark' {
   try {
     const val = localStorage.getItem('obsidiary-color-scheme');
@@ -615,20 +637,57 @@ function getStoredColorScheme(): 'system' | 'light' | 'dark' {
   return 'system';
 }
 
+function getEffectiveColorScheme(): 'light' | 'dark' {
+  const stored = getStoredColorScheme();
+  return stored === 'system' ? getSystemColorScheme() : stored;
+}
+
+function syncThemeControlsUi(): void {
+  const stored = getStoredColorScheme();
+  document.querySelectorAll<HTMLInputElement>('input[name="uiTheme"]').forEach((radio) => {
+    radio.checked = radio.value === stored;
+  });
+}
+
 function applyStandaloneColorScheme(choice: 'system' | 'light' | 'dark', persist = true): void {
+  const rootEl = document.documentElement;
+  rootEl.classList.add('theme-switching');
   const meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
   if (meta) {
     meta.setAttribute('content', choice === 'system' ? 'light dark' : choice);
   }
-  if (!persist) return;
-  try {
-    if (choice === 'system') {
-      localStorage.removeItem('obsidiary-color-scheme');
-    } else {
-      localStorage.setItem('obsidiary-color-scheme', choice);
+  if (choice === 'light' || choice === 'dark') {
+    rootEl.dataset.theme = choice;
+    rootEl.style.colorScheme = choice;
+  } else {
+    delete rootEl.dataset.theme;
+    rootEl.style.removeProperty('color-scheme');
+  }
+  // Force synchronous style flush so cards/buttons switch atomically with background (no 150ms hover-transition flash)
+  void rootEl.offsetHeight;
+  rootEl.classList.remove('theme-switching');
+  if (persist) {
+    try {
+      if (choice === 'system') {
+        localStorage.removeItem('obsidiary-color-scheme');
+      } else {
+        localStorage.setItem('obsidiary-color-scheme', choice);
+      }
+    } catch {
+      // ignore storage errors
     }
-  } catch {
-    // ignore storage errors
+  }
+  syncThemeControlsUi();
+}
+
+function toggleStandaloneColorScheme(): void {
+  const target: 'light' | 'dark' = getEffectiveColorScheme() === 'dark' ? 'light' : 'dark';
+  const sys = getSystemColorScheme();
+  // Per modern-web-guidance (dark-mode-toggle): revert to system when target matches OS preference
+  if (target === sys) {
+    applyStandaloneColorScheme('system', true);
+  } else {
+    applyStandaloneColorScheme(target, true);
   }
 }
 
@@ -781,6 +840,343 @@ async function loadHistoryPage(options?: {
   }
 }
 
+async function loadGraphSnapshot(): Promise<void> {
+  const reqSeq = ++graphRequestSeq;
+  const targetVault = activeVaultId;
+  const res = await transport.call<GraphSnapshotView>('get_graph_snapshot', {
+    includeArchived: graphIncludeArchived,
+    includeMentions: true,
+    includePrivate: false,
+    ...(targetVault !== 'global' ? { vaultId: targetVault } : {}),
+  });
+  if (reqSeq !== graphRequestSeq || targetVault !== activeVaultId) return;
+  graphSnapshot = res;
+  graphLoaded = true;
+  if (graphSelectedNode) {
+    graphSelectedNode = res.nodes.find((n) => n.id === graphSelectedNode!.id) ?? null;
+  }
+}
+
+function destroyGalaxyEngine(): void {
+  if (galaxyEngine) {
+    galaxyEngine.destroy();
+    galaxyEngine = null;
+  }
+}
+
+function renderGraphInspectorHtml(): string {
+  const node = graphSelectedNode;
+  if (!node || !graphSnapshot) return '';
+
+  const dark = getEffectiveColorScheme() === 'dark';
+  const domEntry = getDomainEntry(node.domain);
+  const domColor = getDomainColor(node.domain, dark);
+  const pprInfo = galaxyEngine?.getPprScoreFor(node.id) ?? null;
+
+  const nodeMap = new Map(graphSnapshot.nodes.map((n) => [n.id, n]));
+  const outgoing = graphSnapshot.edges
+    .filter((e) => e.srcId === node.id && (e.kind === 'explicit' || graphIncludeMentions))
+    .map((e) => ({ edge: e, peer: nodeMap.get(e.dstId) }))
+    .filter((item): item is { edge: typeof item.edge; peer: GraphNodeView } => Boolean(item.peer));
+  const incoming = graphSnapshot.edges
+    .filter((e) => e.dstId === node.id && (e.kind === 'explicit' || graphIncludeMentions))
+    .map((e) => ({ edge: e, peer: nodeMap.get(e.srcId) }))
+    .filter((item): item is { edge: typeof item.edge; peer: GraphNodeView } => Boolean(item.peer));
+
+  return `
+    <aside class="graph-inspector" aria-label="${esc(pick('节点详情检视器', 'Node Inspector'))}">
+      <div class="graph-inspector-head">
+        <div>
+          <div class="graph-inspector-domain">
+            <span class="legend-dot" style="background:${domColor};"></span>
+            <span>${esc(pick(domEntry.labelZh, domEntry.labelEn))} · ${esc(node.type)}${node.pinned ? ' · ★' : ''}</span>
+          </div>
+          <h3 class="graph-inspector-title">${esc(node.title)}</h3>
+          <div class="row-meta mono" style="margin-top:0.15rem;">${esc(node.relPath)}</div>
+        </div>
+        <button type="button" class="icon-btn" data-graph-action="close-inspector" title="${esc(pick('关闭检视器', 'Close inspector'))}" aria-label="${esc(pick('关闭', 'Close'))}">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+
+      ${
+        pprInfo
+          ? `
+        <div class="graph-ppr-banner">
+          <div><strong>${pprInfo.isSeed ? pick('★ PPR 检索种子命中', '★ PPR Retrieval Seed') : pick('↳ PPR 多跳扩散激活', '↳ PPR Multi-Hop Activation')}</strong> · <span class="mono">${pprInfo.finalScore.toFixed(4)}</span></div>
+          <div class="mono muted" style="margin-top:0.15rem;">${esc(pprInfo.via)}</div>
+        </div>
+      `
+          : ''
+      }
+
+      ${node.summary ? `<p class="graph-inspector-summary">${esc(node.summary)}</p>` : ''}
+
+      <div class="graph-inspector-meta">
+        <div>
+          <div class="graph-meta-k">${pick('图谱连通度', 'Degree')}</div>
+          <div class="graph-meta-v">${node.degree}</div>
+        </div>
+        <div>
+          <div class="graph-meta-k">${pick('ACT-R 访问', 'Accesses')}</div>
+          <div class="graph-meta-v">${node.accessCount}</div>
+        </div>
+        <div>
+          <div class="graph-meta-k">${pick('V2 语义向量', 'Embedding')}</div>
+          <div class="graph-meta-v">${node.hasEmbedding ? pick('已索引', 'Indexed') : pick('未索引', 'None')}</div>
+        </div>
+        <div>
+          <div class="graph-meta-k">${pick('最近更新', 'Updated')}</div>
+          <div class="graph-meta-v">${formatShortDate(node.updated).slice(0, 10)}</div>
+        </div>
+      </div>
+
+      <div class="action-row">
+        <button type="button" class="btn btn-sm btn-primary" data-graph-preview="${esc(node.relPath)}">${pick('预览完整正文', 'Preview Full Note')}</button>
+        <button type="button" class="btn btn-sm" data-graph-focus="${esc(node.id)}">${pick('居中聚焦', 'Center')}</button>
+      </div>
+
+      ${
+        outgoing.length > 0
+          ? `
+        <div>
+          <div class="graph-rel-heading">${pick(`出链关联 (${outgoing.length})`, `Outgoing (${outgoing.length})`)}</div>
+          <div class="graph-rel-list">
+            ${outgoing
+              .map(
+                ({ edge, peer }) => `
+              <button type="button" class="graph-rel-btn" data-graph-focus="${esc(peer.id)}">
+                <span>${esc(peer.title)}</span>
+                <span class="graph-rel-type">→ ${esc(edge.relationType)}</span>
+              </button>`,
+              )
+              .join('')}
+          </div>
+        </div>
+      `
+          : ''
+      }
+
+      ${
+        incoming.length > 0
+          ? `
+        <div>
+          <div class="graph-rel-heading">${pick(`反向引用 (${incoming.length})`, `Backlinks (${incoming.length})`)}</div>
+          <div class="graph-rel-list">
+            ${incoming
+              .map(
+                ({ edge, peer }) => `
+              <button type="button" class="graph-rel-btn" data-graph-focus="${esc(peer.id)}">
+                <span>${esc(peer.title)}</span>
+                <span class="graph-rel-type">← ${esc(edge.relationType)}</span>
+              </button>`,
+              )
+              .join('')}
+          </div>
+        </div>
+      `
+          : ''
+      }
+    </aside>
+  `;
+}
+
+function updateGraphInspectorDom(): void {
+  const slot = document.getElementById('graph-inspector-slot');
+  if (!slot) return;
+  slot.innerHTML = renderGraphInspectorHtml();
+
+  slot.querySelector('[data-graph-action="close-inspector"]')?.addEventListener('click', () => {
+    graphSelectedNode = null;
+    galaxyEngine?.clearSelection();
+    updateGraphInspectorDom();
+  });
+
+  slot.querySelectorAll<HTMLButtonElement>('[data-graph-focus]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.dataset.graphFocus;
+      if (id) {
+        galaxyEngine?.selectAndFocusNode(id);
+      }
+    });
+  });
+
+  slot.querySelector<HTMLButtonElement>('[data-graph-preview]')?.addEventListener('click', (e) => {
+    const target = (e.currentTarget as HTMLButtonElement).dataset.graphPreview;
+    if (!target) return;
+    void transport
+      .call<{ note: { title: string; relPath: string; body: string; meta: { status: string; domain: string } } }>(
+        'preview_note',
+        { target, includePrivate: false },
+      )
+      .then((res) => {
+        openPreviewDialog(
+          res.note.title,
+          `${res.note.relPath} · ${res.note.meta.domain} · ${res.note.meta.status}`,
+          res.note.body,
+        );
+      })
+      .catch((err) => showToast(formatError(err), 'error'));
+  });
+}
+
+function updateGraphHudDom(): void {
+  const hud = document.getElementById('graph-hud');
+  if (!hud || !graphSnapshot) return;
+  const st = graphSnapshot.stats;
+  const pprBadge = graphPprResult
+    ? `<span class="graph-hud-ppr">· ${pick(`PPR 激活 ${graphPprResult.recall.hits.length} 节点 (${graphPprResult.durationMs}ms)`, `PPR Active: ${graphPprResult.recall.hits.length} nodes (${graphPprResult.durationMs}ms)`)}</span>`
+    : '';
+  hud.innerHTML = `
+    <span><strong>${st.totalNodes}</strong> ${pick('星体节点', 'nodes')}</span>
+    <span>· <strong>${st.explicitEdges}</strong> ${pick('显式边', 'edges')}</span>
+    ${graphIncludeMentions ? `<span>· <strong>${st.mentionEdges}</strong> ${pick('潜在提及', 'mentions')}</span>` : ''}
+    <span>· <strong>${st.orphanCount}</strong> ${pick('孤岛', 'orphans')}</span>
+    ${pprBadge}
+  `;
+}
+
+function renderGraphPanel(s: DashboardState): string {
+  const activeWs = s.activeWorkspaceVault;
+  const heading = activeWs
+    ? pick(`黑曜石星系图谱 · @${activeWs.slug}`, `Obsidian Galaxy Graph · @${activeWs.slug}`)
+    : pick('黑曜石星系知识图谱', 'Obsidian Galaxy Knowledge Graph');
+  const dark = getEffectiveColorScheme() === 'dark';
+  const domainCounts = graphSnapshot?.stats.domainCounts ?? {};
+  const activeDomains = Object.keys(DOMAIN_PALETTE).filter((d) => (domainCounts[d] ?? 0) > 0);
+  const domainsToRender = activeDomains.length > 0 ? activeDomains : Object.keys(DOMAIN_PALETTE).slice(0, 7);
+
+  return `
+    <div class="graph-shell">
+      <header class="page-head" style="margin-bottom: 0.2rem;">
+        <div>
+          <h1>${esc(heading)}</h1>
+          <p class="page-sub">${pick(
+            '拖拽星体观察物理共振，悬停查看关系标签，或输入问题触发 HippoRAG PPR 多跳扩散激活波纹。',
+            'Drag nodes for physics resonance, hover to spotlight typed edges, or enter a query to trace live HippoRAG PPR multi-hop activation ripples.',
+          )}</p>
+        </div>
+      </header>
+
+      <div class="graph-toolbar">
+        <form id="graph-ppr-form" class="graph-search-form">
+          <label for="graph-search-input" class="visually-hidden">${pick('搜索节点或运行 PPR 扩散脉冲', 'Search nodes or trace PPR activation')}</label>
+          <input
+            type="search"
+            id="graph-search-input"
+            class="graph-search-input"
+            value="${esc(graphSearchQuery)}"
+            placeholder="${esc(pick('筛选星体标题，或输入问题运行 PPR 多跳激活...', 'Filter node titles, or enter a query to trace PPR activation...'))}"
+            autocomplete="off"
+          >
+          <button type="submit" class="btn btn-sm btn-primary" ${busyKeys.has('graph-ppr') || !graphLoaded ? 'disabled' : ''}>
+            ${busyKeys.has('graph-ppr') ? pick('激活中...', 'Tracing...') : pick('PPR 激活', 'Trace PPR')}
+          </button>
+          ${
+            graphPprResult || graphSearchQuery
+              ? `<button type="button" class="btn btn-sm" data-graph-action="clear-ppr">${pick('清除', 'Clear')}</button>`
+              : ''
+          }
+        </form>
+
+        <div class="graph-controls">
+          <button type="button" class="graph-toggle-chip" data-graph-toggle="mentions" aria-pressed="${graphIncludeMentions ? 'true' : 'false'}">
+            ${pick('潜在提及', 'Mentions')}
+          </button>
+          <button type="button" class="graph-toggle-chip" data-graph-toggle="archived" aria-pressed="${graphIncludeArchived ? 'true' : 'false'}">
+            ${pick('含归档', 'Archived')}
+          </button>
+          <button type="button" class="graph-toggle-chip" data-graph-toggle="pulses" aria-pressed="${graphAnimatePulses ? 'true' : 'false'}">
+            ${pick('光子流光', 'Pulses')}
+          </button>
+          <div class="graph-zoom-group" role="group" aria-label="${esc(pick('画布缩放控制', 'Canvas zoom controls'))}">
+            <button type="button" class="graph-zoom-btn" data-graph-action="zoom-out" title="${esc(pick('缩小', 'Zoom out'))}" aria-label="${esc(pick('缩小', 'Zoom out'))}">−</button>
+            <button type="button" class="graph-zoom-btn" data-graph-action="fit" title="${esc(pick('居中适配', 'Fit to view'))}" aria-label="${esc(pick('居中适配', 'Fit to view'))}">◎</button>
+            <button type="button" class="graph-zoom-btn" data-graph-action="zoom-in" title="${esc(pick('放大', 'Zoom in'))}" aria-label="${esc(pick('放大', 'Zoom in'))}">+</button>
+            <button type="button" class="graph-zoom-btn" data-graph-action="reheat" title="${esc(pick('重新物理排布', 'Re-layout galaxy'))}" aria-label="${esc(pick('重新排布', 'Re-layout'))}">↻</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="graph-viewport" id="graph-viewport">
+        ${
+          !graphLoaded
+            ? `<div class="graph-empty">${pick('正在加载知识星系拓扑...', 'Loading knowledge galaxy topology...')}</div>`
+            : graphSnapshot && graphSnapshot.nodes.length === 0
+              ? `<div class="graph-empty">${pick('当前记忆库尚无活跃记忆节点，保存几条记忆即可点亮星系。', 'No active memory nodes in this vault yet. Save a few memories to illuminate the galaxy.')}</div>`
+              : `
+            <canvas id="galaxy-canvas" class="graph-canvas" aria-label="${esc(pick('交互式黑曜石星系知识图谱画布', 'Interactive Obsidian Galaxy Knowledge Graph canvas'))}"></canvas>
+            <div class="graph-hud" id="graph-hud"></div>
+            <div class="graph-legend" role="group" aria-label="${esc(pick('按领域筛选星体', 'Filter nodes by domain'))}">
+              ${domainsToRender
+                .map((dom) => {
+                  const meta = getDomainEntry(dom);
+                  const count = domainCounts[dom] ?? 0;
+                  const col = getDomainColor(dom, dark);
+                  const active = graphDomainFilter === dom;
+                  return `
+                <button type="button" class="legend-chip" data-graph-domain="${esc(dom)}" aria-pressed="${active ? 'true' : 'false'}">
+                  <span class="legend-dot" style="background:${col};"></span>
+                  <span>${esc(pick(meta.labelZh, meta.labelEn))}</span>
+                  <span class="mono" style="opacity:0.7;">${count}</span>
+                </button>`;
+                })
+                .join('')}
+            </div>
+            <div id="graph-inspector-slot"></div>
+          `
+        }
+      </div>
+    </div>
+  `;
+}
+
+function mountGalaxyGraph(): void {
+  const canvas = document.getElementById('galaxy-canvas') as HTMLCanvasElement | null;
+  if (!canvas || !graphSnapshot || graphSnapshot.nodes.length === 0) {
+    destroyGalaxyEngine();
+    return;
+  }
+
+  destroyGalaxyEngine();
+  galaxyEngine = new GalaxyGraphEngine(canvas, {
+    onSelectNode: (node) => {
+      graphSelectedNode = node;
+      updateGraphInspectorDom();
+    },
+    onDoubleClickNode: (node) => {
+      void transport
+        .call<{ note: { title: string; relPath: string; body: string; meta: { status: string; domain: string } } }>(
+          'preview_note',
+          { target: node.relPath, includePrivate: false },
+        )
+        .then((res) => {
+          openPreviewDialog(
+            res.note.title,
+            `${res.note.relPath} · ${res.note.meta.domain} · ${res.note.meta.status}`,
+            res.note.body,
+          );
+        })
+        .catch((err) => showToast(formatError(err), 'error'));
+    },
+  });
+
+  galaxyEngine.setOptions({
+    domainFilter: graphDomainFilter,
+    searchFilter: graphPprResult ? '' : graphSearchQuery,
+    showMentions: graphIncludeMentions,
+    animatePulses: graphAnimatePulses,
+  });
+  galaxyEngine.setData(graphSnapshot, true);
+  if (graphPprResult) {
+    galaxyEngine.setPprTrace(graphPprResult);
+  } else if (graphSelectedNode) {
+    galaxyEngine.selectAndFocusNode(graphSelectedNode.id);
+  }
+  updateGraphHudDom();
+  updateGraphInspectorDom();
+}
+
 async function loadArchiveAndGit(): Promise<void> {
   const reqSeq = ++archiveRequestSeq;
   const targetVault = activeVaultId;
@@ -841,7 +1237,7 @@ function renderOverviewPanel(s: DashboardState): string {
 
   const onboardingSection = !s.vaultInitialized && !s.activeWorkspaceVault
     ? `
-    <section class="section-block">
+    <section class="section-block panel-card-accent">
       <div class="section-head">
         <div>
           <h2>${pick('欢迎使用 Obsidiary — 首次初始化 Obsidian 记忆库', 'Welcome to Obsidiary — Initialize Your Obsidian Vault')}</h2>
@@ -875,292 +1271,338 @@ function renderOverviewPanel(s: DashboardState): string {
     : pick('运行概览与运维', 'Overview & Operations');
   const overviewSub = activeWs
     ? pick(
-        `绑定工作区 <span class="mono">${esc(activeWs.workspacePath)}</span> · 专属库目录 <span class="mono">${esc(d.vaultPath)}</span> · Dream: ${formatWsDreamLabel(resolveWsDreamMode(activeWs))} · 向量: ${formatWsEmbedLabel(resolveWsEmbedMode(activeWs))}${activeWs.strictLock ? ' · 严格锁定' : ''}`,
+        `绑定工作区 <span class="mono">${esc(activeWs.workspacePath)}</span> · 专属库 <span class="mono">${esc(d.vaultPath)}</span> · Dream: ${formatWsDreamLabel(resolveWsDreamMode(activeWs))} · 向量: ${formatWsEmbedLabel(resolveWsEmbedMode(activeWs))}${activeWs.strictLock ? ' · 严格锁定' : ''}`,
         `Workspace <span class="mono">${esc(activeWs.workspacePath)}</span> · Vault <span class="mono">${esc(d.vaultPath)}</span> · Dream: ${formatWsDreamLabel(resolveWsDreamMode(activeWs))} · Embeddings: ${formatWsEmbedLabel(resolveWsEmbedMode(activeWs))}${activeWs.strictLock ? ' · Strict Lock' : ''}`,
       )
     : pick(
-        `Vault 目录 <span class="mono">${esc(d.vaultPath)}</span> · 配置文件 <span class="mono">${esc(d.configPath)}</span>`,
+        `Vault <span class="mono">${esc(d.vaultPath)}</span> · 配置 <span class="mono">${esc(d.configPath)}</span>`,
         `Vault <span class="mono">${esc(d.vaultPath)}</span> · Config <span class="mono">${esc(d.configPath)}</span>`,
       );
 
-  const lblStatus = pick('状态', 'Status');
-  const lblCapabilities = pick('支持能力', 'Capabilities');
-  const lblActions = pick('操作', 'Actions');
-  const lblGateState = pick('当前状态', 'Current State');
-  const lblGateThreshold = pick('配置阈值', 'Threshold');
-  const lblDoctorDetail = pick('诊断详情', 'Details');
+  const linePct = hot.maxLines > 0 ? Math.min(100, Math.round((hot.lines / hot.maxLines) * 100)) : 0;
+  const bytePct = hot.maxBytes > 0 ? Math.min(100, Math.round((hot.bytes / hot.maxBytes) * 100)) : 0;
+  const lineTone = linePct >= 90 ? 'bad' : linePct >= 75 ? 'warn' : 'normal';
+  const byteTone = bytePct >= 90 ? 'bad' : bytePct >= 75 ? 'warn' : 'normal';
+
+  const embComplete =
+    s.config.embedding.enabled && emb ? emb.eligibleNotes === 0 || emb.upToDateNotes >= emb.eligibleNotes : false;
+
+  // Four-stage Auto-Dream gate visual states
+  const timeGateReady =
+    gate.hoursSinceLastDream === undefined || gate.hoursSinceLastDream >= gate.minHours;
+  const signalGateReady =
+    gate.changedNotesSinceLastDream >= gate.minChangedNotes ||
+    gate.pendingDailyCount >= gate.minPendingDaily;
+  const quiescenceReady =
+    gate.secondsSinceLastWrite === undefined ||
+    gate.secondsSinceLastWrite >= s.config.dream.quiescenceSeconds;
+  const lockBusy = Boolean(gate.lockHolderPid);
 
   return `
     ${onboardingSection}
-    <section class="section-block">
-      <div class="section-head">
-        <div>
-          <h1>${esc(overviewHeading)}</h1>
-          <p class="section-desc">${overviewSub}</p>
-        </div>
-        <button type="button" class="btn" data-action="refresh-all" ${busyKeys.has('refresh') ? 'disabled' : ''}>
-          ${busyKeys.has('refresh') ? pick('刷新中...', 'Refreshing...') : pick('重新自检', 'Re-check')}
-        </button>
-      </div>
 
-      <div class="metrics-grid">
-        <div class="metric-cell">
-          <div class="metric-label">${pick('记忆与图谱', 'Memory & Graph')}</div>
-          <div class="metric-value">${stats ? pick(`${stats.activeNotes} 篇活跃`, `${stats.activeNotes} Active`) : pick('未初始化', 'Not Initialized')}</div>
-          <div class="metric-sub">${stats ? pick(`${stats.totalEdges} 条边 · ${s.archivedCount} 篇归档`, `${stats.totalEdges} edges · ${s.archivedCount} archived`) : ''}</div>
-        </div>
-        <div class="metric-cell">
-          <div class="metric-label">${pick('V2 语义向量', 'V2 Embeddings')}</div>
-          <div class="metric-value">${
-            s.config.embedding.enabled
-              ? emb
-                ? `${emb.upToDateNotes}/${emb.eligibleNotes}`
-                : pick('已启用', 'Enabled')
-              : pick('未启用', 'Disabled')
-          }</div>
-          <div class="metric-sub">${
-            s.config.embedding.enabled
-              ? `${esc(s.config.embedding.model)}${emb?.dims ? ` (${emb.dims}d)` : ''}`
-              : pick('仅词法 + PPR', 'Lexical + PPR only')
-          }</div>
-        </div>
-        <div class="metric-cell">
-          <div class="metric-label">${pick('Auto-Dream 路由', 'Auto-Dream Route')}</div>
-          <div class="metric-value">${esc(tierLabel)}</div>
-          <div class="metric-sub">${
-            gate.eligible
-              ? pick('满足门控待整理', 'Ready to consolidate')
-              : pick(
-                  `待办 L2: ${s.pendingDream ? s.pendingDream.workItemsCount : 0} 项`,
-                  `Pending L2: ${s.pendingDream ? s.pendingDream.workItemsCount : 0}`,
-                )
-          }</div>
-        </div>
-        <div class="metric-cell">
-          <div class="metric-label">${pick('健康自检', 'Health Check')}</div>
-          <div class="metric-value ${d.ok ? 'status-ok' : 'status-warn'}">${pick(`${passCount}/${d.checks.length} 通过`, `${passCount}/${d.checks.length} Passed`)}</div>
-          <div class="metric-sub">${pick(
-            `已接入 ${installedCount} 个客户端 · 热记忆 ${hot.lines}/${hot.maxLines} 行`,
-            `${installedCount} clients connected · Hot index ${hot.lines}/${hot.maxLines} lines`,
-          )}</div>
-        </div>
+    <header class="page-head">
+      <div>
+        <h1>${esc(overviewHeading)}</h1>
+        <p class="page-sub">${overviewSub}</p>
       </div>
-
-      <div class="action-row" style="margin-top: 0.9rem;">
-        <button type="button" class="btn btn-primary" data-action="op-embed" ${busyKeys.has('op-embed') || !s.vaultInitialized ? 'disabled' : ''}>
+      <div class="action-row">
+        ${
+          activeWs
+            ? `<button type="button" class="btn btn-sm" data-action="switch-global-vault">${pick('回全局库', 'Global Vault')}</button>`
+            : ''
+        }
+        <button type="button" class="btn btn-sm btn-primary" data-action="op-embed" ${busyKeys.has('op-embed') || !s.vaultInitialized ? 'disabled' : ''}>
           ${busyKeys.has('op-embed') ? pick('正在补齐向量...', 'Embedding...') : pick('差量补齐向量', 'Embed Missing')}
         </button>
-        <button type="button" class="btn" data-action="op-reindex" ${busyKeys.has('op-reindex') || !s.vaultInitialized ? 'disabled' : ''}>
+        <button type="button" class="btn btn-sm" data-action="op-reindex" ${busyKeys.has('op-reindex') || !s.vaultInitialized ? 'disabled' : ''}>
           ${busyKeys.has('op-reindex') ? pick('重建中...', 'Rebuilding...') : pick('全量重建索引', 'Rebuild Index')}
         </button>
-        <button type="button" class="btn" data-action="op-dream" ${busyKeys.has('op-dream') || !s.vaultInitialized ? 'disabled' : ''}>
-          ${busyKeys.has('op-dream') ? pick('Dream 整理中...', 'Running Dream...') : pick('立即执行 Dream 整理', 'Run Dream Now')}
+        <button type="button" class="btn btn-sm" data-action="op-dream" ${busyKeys.has('op-dream') || !s.vaultInitialized ? 'disabled' : ''}>
+          ${busyKeys.has('op-dream') ? pick('Dream 整理中...', 'Running Dream...') : pick('立即 Dream 整理', 'Run Dream')}
         </button>
       </div>
+    </header>
 
-      ${
-        lastOpsMessage
-          ? `<div class="status-banner" data-tone="${lastOpsMessage.tone}">${esc(lastOpsMessage.text)}</div>`
-          : ''
-      }
-    </section>
+    ${
+      lastOpsMessage
+        ? `<div class="status-banner" style="margin-top:0; margin-bottom:1.15rem;" data-tone="${lastOpsMessage.tone}">${esc(lastOpsMessage.text)}</div>`
+        : ''
+    }
 
-    <section class="section-block">
-      <div class="section-head">
-        <div>
-          <h2>${pick(
-            `本机 AI 客户端生态接入（自动探测 ${detectedCount}/${s.agents.length}）`,
-            `Local AI Client Integrations (${detectedCount}/${s.agents.length} Detected)`,
-          )}</h2>
-          <p class="section-desc">${pick(
-            '通过统一内核与薄能力适配层平等接入 Antigravity、DeepSeek Harness、Claude Code、Claude Desktop 与 OpenAI Codex CLI。勾选所需客户端一键安装或同步，修改前自动创建 .bak 备份。',
-            'Connect Antigravity, DeepSeek Harness, Claude Code, Claude Desktop, and OpenAI Codex CLI via one unified local core. Select clients to install or sync; automatic .bak backups are created before edits.',
-          )}</p>
+    <section class="metrics-grid" aria-label="${esc(pick('核心指标', 'Key Metrics'))}">
+      <div class="metric-cell" data-tone="accent">
+        <div class="metric-head">
+          <span class="metric-label">${pick('记忆与图谱', 'Memory & Graph')}</span>
+          <svg class="metric-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 20 8.5 16.5 21 7.5 21 4 8.5"/><line x1="12" y1="2" x2="12" y2="21"/></svg>
         </div>
-        <div class="action-row">
-          <button type="button" class="btn btn-sm" data-action="op-scan-agents" ${busyKeys.has('op-scan') ? 'disabled' : ''}>
-            ${busyKeys.has('op-scan') ? pick('扫描中...', 'Scanning...') : pick('重新扫描', 'Rescan')}
-          </button>
-          <button type="button" class="btn btn-sm btn-primary" data-action="op-connect" ${busyKeys.has('op-connect') || !s.vaultInitialized || selectedAgentTargets.size === 0 ? 'disabled' : ''}>
-            ${
-              busyKeys.has('op-connect')
-                ? pick('接入中...', 'Connecting...')
-                : !s.vaultInitialized
-                  ? pick('请先初始化 Vault', 'Initialize Vault First')
-                  : pick(`接入 / 同步所选 (${selectedAgentTargets.size})`, `Connect / Sync Selected (${selectedAgentTargets.size})`)
-            }
-          </button>
-        </div>
+        <div class="metric-value">${stats ? pick(`${stats.activeNotes} 篇活跃`, `${stats.activeNotes} Active`) : pick('未初始化', 'Not Initialized')}</div>
+        <div class="metric-sub">${stats ? pick(`${stats.totalEdges} 条图谱边 · ${s.archivedCount} 篇归档`, `${stats.totalEdges} edges · ${s.archivedCount} archived`) : pick('请先初始化 Vault', 'Initialize Vault first')}</div>
       </div>
 
-      <div class="table-wrapper" tabindex="0" role="region" aria-label="${esc(pick('本机 AI 客户端接入列表', 'Local AI Client Integrations'))}">
-        <table class="responsive-table">
-          <thead>
-            <tr>
-              <th>${pick('客户端', 'Client')}</th>
-              <th>${lblStatus}</th>
-              <th>${lblCapabilities}</th>
-              <th>${lblActions}</th>
-            </tr>
-          </thead>
-          <tbody>
+      <div class="metric-cell" data-tone="${s.config.embedding.enabled ? (embComplete ? 'ok' : 'warn') : 'accent'}">
+        <div class="metric-head">
+          <span class="metric-label">${pick('V2 语义向量', 'V2 Embeddings')}</span>
+          <svg class="metric-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="7" r="2.5"/><circle cx="12" cy="18" r="2.5"/><line x1="8.1" y1="7.2" x2="15.6" y2="7.2"/><line x1="7.2" y1="8.2" x2="10.8" y2="15.8"/><line x1="16.7" y1="9.2" x2="13.2" y2="15.8"/></svg>
+        </div>
+        <div class="metric-value">${
+          s.config.embedding.enabled
+            ? emb
+              ? `${emb.upToDateNotes}/${emb.eligibleNotes}`
+              : pick('已启用', 'Enabled')
+            : pick('未启用', 'Disabled')
+        }</div>
+        <div class="metric-sub">${
+          s.config.embedding.enabled
+            ? `${esc(s.config.embedding.model)}${emb?.dims ? ` (${emb.dims}d)` : ''}`
+            : pick('仅词法 + PPR', 'Lexical + PPR only')
+        }</div>
+      </div>
+
+      <div class="metric-cell" data-tone="${gate.eligible ? 'ok' : 'accent'}">
+        <div class="metric-head">
+          <span class="metric-label">${pick('Auto-Dream 路由', 'Auto-Dream Route')}</span>
+          <svg class="metric-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+        </div>
+        <div class="metric-value">${esc(tierLabel)}</div>
+        <div class="metric-sub">${
+          gate.eligible
+            ? pick('门控已就绪 · 待整理', 'Gate ready to consolidate')
+            : pick(
+                `待办 L2: ${s.pendingDream ? s.pendingDream.workItemsCount : 0} 项`,
+                `Pending L2: ${s.pendingDream ? s.pendingDream.workItemsCount : 0}`,
+              )
+        }</div>
+      </div>
+
+      <div class="metric-cell" data-tone="${d.ok ? 'ok' : 'warn'}">
+        <div class="metric-head">
+          <span class="metric-label">${pick('健康自检', 'Health Check')}</span>
+          <svg class="metric-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+        </div>
+        <div class="metric-value ${d.ok ? 'status-ok' : 'status-warn'}">${pick(`${passCount}/${d.checks.length} 通过`, `${passCount}/${d.checks.length} Passed`)}</div>
+        <div class="metric-sub">${pick(
+          `已接入 ${installedCount} 客户端 · 热索引 ${hot.lines}/${hot.maxLines} 行`,
+          `${installedCount} clients · Hot index ${hot.lines}/${hot.maxLines} lines`,
+        )}</div>
+      </div>
+    </section>
+
+    <div class="overview-bento">
+      <div class="bento-col">
+        <section class="panel-card" aria-labelledby="clients-heading">
+          <div class="section-head">
+            <div>
+              <h2 id="clients-heading">${pick(
+                `本机 AI 客户端生态（探测 ${detectedCount}/${s.agents.length}）`,
+                `Local AI Client Integrations (${detectedCount}/${s.agents.length} Detected)`,
+              )}</h2>
+              <p class="section-desc">${pick(
+                '统一内核与薄能力适配层平等接入 5 大主力客户端。勾选所需项一键同步，改写前自动生成 .bak 备份。',
+                'Connect 5 major AI clients through one unified local core. Select targets to install or sync with automatic .bak backups.',
+              )}</p>
+            </div>
+            <div class="action-row">
+              <button type="button" class="btn btn-sm" data-action="op-scan-agents" ${busyKeys.has('op-scan') ? 'disabled' : ''}>
+                ${busyKeys.has('op-scan') ? pick('扫描中...', 'Scanning...') : pick('重新扫描', 'Rescan')}
+              </button>
+              <button type="button" class="btn btn-sm btn-primary" data-action="op-connect" ${busyKeys.has('op-connect') || !s.vaultInitialized || selectedAgentTargets.size === 0 ? 'disabled' : ''}>
+                ${
+                  busyKeys.has('op-connect')
+                    ? pick('接入中...', 'Connecting...')
+                    : !s.vaultInitialized
+                      ? pick('请先初始化 Vault', 'Initialize Vault First')
+                      : pick(`接入 / 同步所选 (${selectedAgentTargets.size})`, `Connect / Sync Selected (${selectedAgentTargets.size})`)
+                }
+              </button>
+            </div>
+          </div>
+
+          <div class="client-matrix" role="list" aria-label="${esc(pick('本机 AI 客户端接入列表', 'Local AI Client Integrations'))}">
             ${s.agents
-              .map(
-                (a) => `
-              <tr>
-                <th>
-                  <label class="check-label">
-                    <input type="checkbox" data-agent-select="${esc(a.target)}" ${selectedAgentTargets.has(a.target) ? 'checked' : ''}>
+              .map((a) => {
+                const isSel = selectedAgentTargets.has(a.target);
+                const stateKey = a.installed ? 'ok' : a.detected ? 'warn' : 'muted';
+                const stateGlyph = a.installed ? '✓' : a.detected ? '◔' : '○';
+                const stateText = a.installed
+                  ? pick('已接入', 'Connected')
+                  : a.detected
+                    ? pick('已探测', 'Detected')
+                    : pick('未安装', 'Not Installed');
+                return `
+              <article class="client-card" role="listitem" data-selected="${isSel ? 'true' : 'false'}">
+                <div class="client-card-top">
+                  <label class="client-title-label">
+                    <input type="checkbox" class="checkbox-native" data-agent-select="${esc(a.target)}" ${isSel ? 'checked' : ''}>
                     <span>${esc(a.label)}</span>
                   </label>
-                  <div class="row-meta">${esc(localizeAgentDetail(a.detail))}</div>
-                </th>
-                <td data-label="${esc(lblStatus)}" class="status-cell ${a.installed ? 'status-ok' : a.detected ? 'status-warn' : ''}">
-                  ${a.installed ? pick('已接入', 'Connected') : a.detected ? pick('已探测', 'Detected') : pick('未安装', 'Not Installed')}
-                </td>
-                <td data-label="${esc(lblCapabilities)}" class="mono">${esc(a.capabilities.join(' · '))}</td>
-                <td data-label="${esc(lblActions)}">
+                  <span class="state-indicator" data-state="${stateKey}">
+                    <span class="state-glyph" aria-hidden="true">${stateGlyph}</span>
+                    <span>${stateText}</span>
+                  </span>
+                </div>
+                <div class="client-caps">${esc(a.capabilities.join(' · '))}</div>
+                <div class="client-detail">${esc(localizeAgentDetail(a.detail))}</div>
+                <div class="client-card-foot">
+                  <span class="mono muted" style="font-size: 0.75rem;">${esc(a.target)}</span>
                   ${
                     a.installed
                       ? `<button type="button" class="btn btn-sm btn-danger" data-action="op-disconnect-agent" data-target="${esc(a.target)}" data-label="${esc(a.label)}" ${busyKeys.has('op-connect') ? 'disabled' : ''}>${pick('卸载', 'Disconnect')}</button>`
-                      : `<span class="muted">—</span>`
+                      : `<span class="muted" style="font-size: 0.75rem;">${a.detected ? pick('勾选后可同步接入', 'Check to connect') : pick('未检测到安装', 'Not detected')}</span>`
                   }
-                </td>
-              </tr>`,
-              )
+                </div>
+              </article>`;
+              })
               .join('')}
-          </tbody>
-        </table>
-      </div>
-    </section>
-
-    <section class="section-block">
-      <div class="section-head">
-        <div>
-          <h2>${pick('热记忆水位与稳定前缀', 'Hot Index & Stable Prefix')}</h2>
-          <p class="section-desc">${pick(
-            `SessionStart 注入前会自动剥离时间戳以维持 KV-Cache 前缀稳定，估算约 ${hot.estimatedTokens} tokens。`,
-            `Timestamps are stripped before SessionStart injection to preserve KV-cache prefix stability (~${hot.estimatedTokens} tokens estimated).`,
-          )}</p>
-        </div>
-      </div>
-
-      <div class="meter-row">
-        <div class="meter-item">
-          <div class="meter-label-row">
-            <span>${pick('行数配额', 'Line Budget')}</span>
-            <span class="mono">${pick(`${hot.lines} / ${hot.maxLines} 行`, `${hot.lines} / ${hot.maxLines} lines`)}</span>
           </div>
-          <progress max="${hot.maxLines}" value="${Math.min(hot.lines, hot.maxLines)}"></progress>
-        </div>
-        <div class="meter-item">
-          <div class="meter-label-row">
-            <span>${pick('字节体积', 'Byte Size')}</span>
-            <span class="mono">${formatBytes(hot.bytes)} / ${formatBytes(hot.maxBytes)}</span>
+        </section>
+      </div>
+
+      <div class="bento-col">
+        <section class="panel-card" aria-labelledby="hot-index-heading">
+          <div class="section-head">
+            <div>
+              <h2 id="hot-index-heading">${pick('热记忆水位与稳定前缀', 'Hot Index & Stable Prefix')}</h2>
+              <p class="section-desc">${pick(
+                `注入前自动剥离易变时间戳维持 KV-Cache 稳定，约 ${hot.estimatedTokens} tokens。`,
+                `Strips volatile timestamps for KV-cache prefix stability (~${hot.estimatedTokens} tokens).`,
+              )}</p>
+            </div>
           </div>
-          <progress max="${hot.maxBytes}" value="${Math.min(hot.bytes, hot.maxBytes)}"></progress>
-        </div>
-      </div>
 
-      <details>
-        <summary>${pick('预览实际注入给 Agent 的 MEMORY.md 稳定正文', 'Preview Stable MEMORY.md Payload Injected to Agents')}</summary>
-        <div class="details-body">
-          <pre class="code-view">${esc(hot.stableContent)}</pre>
-        </div>
-      </details>
-    </section>
+          <div class="gauge-stack">
+            <div class="gauge-item">
+              <div class="gauge-meta">
+                <span class="gauge-label">${pick('行数配额', 'Line Budget')}</span>
+                <span class="gauge-numbers">${pick(`${hot.lines} / ${hot.maxLines} 行 (${linePct}%)`, `${hot.lines} / ${hot.maxLines} lines (${linePct}%)`)}</span>
+              </div>
+              <div class="gauge-track" role="progressbar" aria-label="${esc(pick('热索引行数配额', 'Hot index line budget'))}" aria-valuemin="0" aria-valuemax="${hot.maxLines}" aria-valuenow="${Math.min(hot.lines, hot.maxLines)}">
+                <div class="gauge-fill" data-tone="${lineTone}" style="width: ${linePct}%;"></div>
+              </div>
+            </div>
 
-    <section class="section-block">
-      <div class="section-head">
-        <div>
-          <h2>${pick('Auto-Dream 2.1 四道门控状态', 'Auto-Dream 2.1 Four-Stage Gates')}</h2>
-          <p class="section-desc">${esc(localizeDreamGateReason(gate))}</p>
-        </div>
-      </div>
-      <div class="table-wrapper" tabindex="0" role="region" aria-label="${esc(pick('Auto-Dream 门控详情', 'Auto-Dream Gate Details'))}">
-        <table class="responsive-table">
-          <thead>
-            <tr>
-              <th>${pick('门控维度', 'Gate')}</th>
-              <th>${lblGateState}</th>
-              <th>${lblGateThreshold}</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <th>${pick('时间门控', 'Time Gate')}</th>
-              <td data-label="${esc(lblGateState)}" class="mono">${
-                gate.hoursSinceLastDream !== undefined
-                  ? pick(
-                      `已过 ${gate.hoursSinceLastDream} 小时（上次 ${formatShortDate(gate.lastDreamAt)}）`,
-                      `${gate.hoursSinceLastDream}h elapsed (last: ${formatShortDate(gate.lastDreamAt)})`,
-                    )
-                  : pick('尚未运行过 Dream', 'Never run yet')
-              }</td>
-              <td data-label="${esc(lblGateThreshold)}" class="mono">${pick(`${gate.minHours} 小时`, `${gate.minHours}h`)}</td>
-            </tr>
-            <tr>
-              <th>${pick('增量信号门控', 'Incremental Signal')}</th>
-              <td data-label="${esc(lblGateState)}" class="mono">${pick(
-                `变更 ${gate.changedNotesSinceLastDream} 篇 · 待整理流水 ${gate.pendingDailyCount} 篇`,
-                `${gate.changedNotesSinceLastDream} changed notes · ${gate.pendingDailyCount} pending daily logs`,
-              )}</td>
-              <td data-label="${esc(lblGateThreshold)}" class="mono">${pick(
-                `≥ ${gate.minChangedNotes} 篇 或 ≥ ${gate.minPendingDaily} 篇流水`,
-                `≥ ${gate.minChangedNotes} notes or ≥ ${gate.minPendingDaily} daily logs`,
-              )}</td>
-            </tr>
-            <tr>
-              <th>${pick('写静默与锁状态', 'Quiescence & Lock')}</th>
-              <td data-label="${esc(lblGateState)}" class="mono">${
-                gate.lockHolderPid
-                  ? pick(`运行中 (PID ${gate.lockHolderPid})`, `Running (PID ${gate.lockHolderPid})`)
-                  : pick('空闲', 'Idle')
-              }${
-                gate.secondsSinceLastWrite !== undefined
-                  ? pick(` · 距上次写入 ${gate.secondsSinceLastWrite}s`, ` · ${gate.secondsSinceLastWrite}s since last write`)
-                  : ''
-              }</td>
-              <td data-label="${esc(lblGateThreshold)}" class="mono">${pick(
-                `冷却 ${s.config.dream.quiescenceSeconds}s · 节流 ${gate.scanThrottleMinutes}m`,
-                `Cooldown ${s.config.dream.quiescenceSeconds}s · Throttle ${gate.scanThrottleMinutes}m`,
-              )}</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
+            <div class="gauge-item">
+              <div class="gauge-meta">
+                <span class="gauge-label">${pick('字节体积', 'Byte Size')}</span>
+                <span class="gauge-numbers">${formatBytes(hot.bytes)} / ${formatBytes(hot.maxBytes)} (${bytePct}%)</span>
+              </div>
+              <div class="gauge-track" role="progressbar" aria-label="${esc(pick('热索引字节体积', 'Hot index byte size'))}" aria-valuemin="0" aria-valuemax="${hot.maxBytes}" aria-valuenow="${Math.min(hot.bytes, hot.maxBytes)}">
+                <div class="gauge-fill" data-tone="${byteTone}" style="width: ${bytePct}%;"></div>
+              </div>
+            </div>
+          </div>
 
-    <section class="section-block">
-      <div class="section-head">
-        <div>
-          <h2>${pick('系统自检清单（Doctor）', 'System Diagnostics (Doctor)')}</h2>
-        </div>
+          <details>
+            <summary>${pick('预览实际注入给 Agent 的 MEMORY.md 稳定正文', 'Preview Stable MEMORY.md Payload')}</summary>
+            <div class="details-body">
+              <pre class="code-view">${esc(hot.stableContent)}</pre>
+            </div>
+          </details>
+        </section>
+
+        <section class="panel-card" aria-labelledby="dream-gates-heading">
+          <div class="section-head">
+            <div>
+              <h2 id="dream-gates-heading">${pick('Auto-Dream 2.1 四道门控管线', 'Auto-Dream 2.1 Gate Pipeline')}</h2>
+            </div>
+          </div>
+
+          <div class="dream-pipeline" role="list" aria-label="${esc(pick('Auto-Dream 门控管线', 'Auto-Dream Gate Pipeline'))}">
+            <div class="gate-step" role="listitem" data-state="${timeGateReady ? 'ready' : 'wait'}">
+              <span class="gate-node" aria-hidden="true">${timeGateReady ? '✓' : '1'}</span>
+              <div class="gate-body">
+                <div class="gate-title">${pick('时间门控', 'Time Gate')}</div>
+                <div class="gate-detail">${
+                  gate.hoursSinceLastDream !== undefined
+                    ? pick(
+                        `已过 ${gate.hoursSinceLastDream}h · 上次 ${formatShortDate(gate.lastDreamAt)}`,
+                        `${gate.hoursSinceLastDream}h elapsed · last ${formatShortDate(gate.lastDreamAt)}`,
+                      )
+                    : pick('尚未运行过 Dream', 'Never run yet')
+                }</div>
+              </div>
+              <span class="gate-threshold">${pick(`≥ ${gate.minHours}h`, `≥ ${gate.minHours}h`)}</span>
+            </div>
+
+            <div class="gate-step" role="listitem" data-state="${signalGateReady ? 'ready' : 'wait'}">
+              <span class="gate-node" aria-hidden="true">${signalGateReady ? '✓' : '2'}</span>
+              <div class="gate-body">
+                <div class="gate-title">${pick('增量信号', 'Incremental Signal')}</div>
+                <div class="gate-detail">${pick(
+                  `变更 ${gate.changedNotesSinceLastDream} 篇 · 流水 ${gate.pendingDailyCount} 篇`,
+                  `${gate.changedNotesSinceLastDream} changed · ${gate.pendingDailyCount} daily logs`,
+                )}</div>
+              </div>
+              <span class="gate-threshold">${pick(`≥${gate.minChangedNotes} 篇 / ≥${gate.minPendingDaily} 流水`, `≥${gate.minChangedNotes}n / ≥${gate.minPendingDaily}d`)}</span>
+            </div>
+
+            <div class="gate-step" role="listitem" data-state="${quiescenceReady ? 'ready' : 'wait'}">
+              <span class="gate-node" aria-hidden="true">${quiescenceReady ? '✓' : '3'}</span>
+              <div class="gate-body">
+                <div class="gate-title">${pick('云同步写静默', 'Write Quiescence')}</div>
+                <div class="gate-detail">${
+                  gate.secondsSinceLastWrite !== undefined
+                    ? pick(`距上次写入 ${gate.secondsSinceLastWrite}s`, `${gate.secondsSinceLastWrite}s since last write`)
+                    : pick('无近期写入争用', 'No recent write contention')
+                }</div>
+              </div>
+              <span class="gate-threshold">${pick(`冷却 ${s.config.dream.quiescenceSeconds}s`, `${s.config.dream.quiescenceSeconds}s`)}</span>
+            </div>
+
+            <div class="gate-step" role="listitem" data-state="${lockBusy ? 'active' : 'ready'}">
+              <span class="gate-node" aria-hidden="true">${lockBusy ? '•' : '✓'}</span>
+              <div class="gate-body">
+                <div class="gate-title">${pick('进程互斥锁', 'Concurrency Lock')}</div>
+                <div class="gate-detail">${
+                  gate.lockHolderPid
+                    ? pick(`运行中 (PID ${gate.lockHolderPid})`, `Running (PID ${gate.lockHolderPid})`)
+                    : pick('空闲就绪', 'Idle & unlocked')
+                }</div>
+              </div>
+              <span class="gate-threshold">${pick(`节流 ${gate.scanThrottleMinutes}m`, `Throttle ${gate.scanThrottleMinutes}m`)}</span>
+            </div>
+          </div>
+
+          <div class="gate-verdict" data-ready="${gate.eligible ? 'true' : 'false'}">
+            ${esc(localizeDreamGateReason(gate))}
+          </div>
+        </section>
       </div>
-      <div class="table-wrapper" tabindex="0" role="region" aria-label="${esc(pick('系统自检清单', 'System Diagnostics'))}">
-        <table class="responsive-table">
-          <thead>
-            <tr>
-              <th>${pick('组件', 'Component')}</th>
-              <th>${lblStatus}</th>
-              <th>${lblDoctorDetail}</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${d.checks
-              .map(
-                (c) => `
-              <tr>
-                <th>${esc(c.name)}</th>
-                <td data-label="${esc(lblStatus)}" class="status-cell ${c.ok ? 'status-ok' : 'status-bad'}">${c.ok ? pick('正常', 'OK') : pick('需关注', 'Attention')}</td>
-                <td data-label="${esc(lblDoctorDetail)}" class="mono">${esc(c.detail)}</td>
-              </tr>`,
-              )
-              .join('')}
-          </tbody>
-        </table>
+    </div>
+
+    <details class="doctor-accordion" data-ok="${d.ok ? 'true' : 'false'}" ${d.ok ? '' : 'open'}>
+      <summary class="doctor-summary">
+        <span class="doctor-summary-left">
+          <span class="state-indicator" data-state="${d.ok ? 'ok' : 'bad'}">
+            <span class="state-glyph" aria-hidden="true">${d.ok ? '✓' : '!' }</span>
+            <span>${pick(`${passCount}/${d.checks.length}`, `${passCount}/${d.checks.length}`)}</span>
+          </span>
+          <span class="doctor-summary-title">${pick('系统自检清单（Doctor）', 'System Diagnostics (Doctor)')}</span>
+        </span>
+        <span class="doctor-summary-hint">${
+          d.ok
+            ? pick('全部组件健康正常 · 点击展开明细', 'All components healthy · Click to inspect')
+            : pick('存在需关注项 · 请检查以下详情', 'Attention required · Inspect details below')
+        }</span>
+      </summary>
+      <div class="doctor-list" role="list" aria-label="${esc(pick('系统自检清单', 'System Diagnostics'))}">
+        ${d.checks
+          .map(
+            (c) => `
+          <div class="doctor-row" role="listitem" data-ok="${c.ok ? 'true' : 'false'}">
+            <div class="doctor-row-main">
+              <div class="doctor-row-name">${esc(c.name)}</div>
+              <div class="doctor-row-detail">${esc(c.detail)}</div>
+            </div>
+            <span class="state-indicator" data-state="${c.ok ? 'ok' : 'bad'}">
+              <span class="state-glyph" aria-hidden="true">${c.ok ? '✓' : '×'}</span>
+              <span>${c.ok ? pick('正常', 'OK') : pick('需关注', 'Attention')}</span>
+            </span>
+          </div>`,
+          )
+          .join('')}
       </div>
-    </section>
+    </details>
   `;
 }
 
@@ -1189,7 +1631,7 @@ function renderModelsPanel(s: DashboardState): string {
   const wsEmbedMode = wsVault ? resolveWsEmbedMode(wsVault) : 'inherit';
   const wsStrategySection = wsVault
     ? `
-    <section class="section-block">
+    <section class="section-block panel-card-accent">
       <div class="section-head">
         <div>
           <h1>${pick(`专属库策略：@${esc(wsVault.slug)}`, `Workspace Vault Policy: @${esc(wsVault.slug)}`)}</h1>
@@ -1659,19 +2101,23 @@ function renderModelsPanel(s: DashboardState): string {
 
         ${
           transport.mode === 'web-http'
-            ? `
+            ? (() => {
+                const sysModeLabel =
+                  getSystemColorScheme() === 'dark' ? pick('当前深色', 'Dark') : pick('当前浅色', 'Light');
+                return `
           <div class="field">
             <label>${pick('本地浏览器外观主题', 'Browser Color Theme')}</label>
             <div class="segmented" role="radiogroup" aria-label="${esc(pick('外观主题', 'Color Theme'))}">
               <input type="radio" id="theme-system" name="uiTheme" value="system" ${storedTheme === 'system' ? 'checked' : ''}>
-              <label for="theme-system">${pick('跟随系统', 'System')}</label>
+              <label for="theme-system">${pick(`跟随系统（${sysModeLabel}）`, `System (${sysModeLabel})`)}</label>
               <input type="radio" id="theme-light" name="uiTheme" value="light" ${storedTheme === 'light' ? 'checked' : ''}>
               <label for="theme-light">${pick('浅色', 'Light')}</label>
               <input type="radio" id="theme-dark" name="uiTheme" value="dark" ${storedTheme === 'dark' ? 'checked' : ''}>
               <label for="theme-dark">${pick('深色', 'Dark')}</label>
             </div>
           </div>
-        `
+        `;
+              })()
             : ''
         }
       </div>
@@ -1681,12 +2127,9 @@ function renderModelsPanel(s: DashboardState): string {
 
 function renderRecallPanel(): string {
   const res = recallResult;
-  const lblDecision = pick('判定', 'Decision');
-  const lblChannelsScore = pick('通道与分数', 'Channels & Score');
-  const lblReason = pick('判定原因', 'Reason');
-  const lblFinalScore = pick('综合分', 'Score');
-  const lblChannelBreakdown = pick('召回通道明细', 'Channel Breakdown');
-  const lblFreshness = pick('鲜度与操作', 'Freshness & Action');
+  const maxHitScore = res
+    ? Math.max(0.0001, ...res.recall.hits.map((h) => Number(h.score.finalScore) || 0))
+    : 1;
 
   return `
     <section class="section-block">
@@ -1767,7 +2210,7 @@ function renderRecallPanel(): string {
           </div>
         </div>
 
-        <div class="status-banner" data-tone="${res.preRecall.wouldInject ? 'ok' : 'warn'}">
+        <div class="status-banner" style="margin-top:0;" data-tone="${res.preRecall.wouldInject ? 'ok' : 'warn'}">
           ${
             res.preRecall.wouldInject
               ? pick(
@@ -1781,30 +2224,23 @@ function renderRecallPanel(): string {
         ${
           res.preRecall.candidates.length > 0
             ? `
-          <div class="table-wrapper" tabindex="0" role="region" aria-label="${esc(pick('自动预召回候选判定', 'Auto Pre-Recall Candidates'))}" style="margin-top:0.75rem;">
-            <table class="responsive-table">
-              <thead>
-                <tr>
-                  <th>${pick('候选笔记', 'Candidate Note')}</th>
-                  <th>${lblDecision}</th>
-                  <th>${lblChannelsScore}</th>
-                  <th>${lblReason}</th>
-                </tr>
-              </thead>
-              <tbody>
-                ${res.preRecall.candidates
-                  .map(
-                    (c) => `
-                  <tr>
-                    <th>${esc(c.title)}</th>
-                    <td data-label="${esc(lblDecision)}" class="status-cell ${c.accepted ? 'status-ok' : 'status-warn'}">${c.accepted ? pick('注入', 'Inject') : pick('拦截', 'Skip')}</td>
-                    <td data-label="${esc(lblChannelsScore)}" class="mono">final=${c.finalScore}${c.vectorScore !== undefined ? ` · vec=${c.vectorScore}` : ''}${c.pprScore !== undefined ? ` · ppr=${c.pprScore}` : ''}</td>
-                    <td data-label="${esc(lblReason)}">${esc(localizePreRecallCandidateReason(c.reason))}</td>
-                  </tr>`,
-                  )
-                  .join('')}
-              </tbody>
-            </table>
+          <div class="card-list" role="list" aria-label="${esc(pick('自动预召回候选判定', 'Auto Pre-Recall Candidates'))}">
+            ${res.preRecall.candidates
+              .map(
+                (c) => `
+              <div class="candidate-card" role="listitem" data-accepted="${c.accepted ? 'true' : 'false'}">
+                <div class="candidate-title">${esc(c.title)}</div>
+                <span class="state-indicator" data-state="${c.accepted ? 'ok' : 'warn'}">
+                  <span class="state-glyph" aria-hidden="true">${c.accepted ? '✓' : '—'}</span>
+                  <span>${c.accepted ? pick('注入', 'Inject') : pick('拦截', 'Skip')}</span>
+                </span>
+                <div class="candidate-meta">
+                  <span class="mono">final=${c.finalScore}${c.vectorScore !== undefined ? ` · vec=${c.vectorScore}` : ''}${c.pprScore !== undefined ? ` · ppr=${c.pprScore}` : ''}</span>
+                  <span>${esc(localizePreRecallCandidateReason(c.reason))}</span>
+                </div>
+              </div>`,
+              )
+              .join('')}
           </div>
         `
             : ''
@@ -1845,51 +2281,45 @@ function renderRecallPanel(): string {
           res.recall.hits.length === 0
             ? `<p class="muted">${pick('无匹配结果，可尝试更换关键词或调低 minSimilarity。', 'No matching notes. Try different keywords or lower minSimilarity.')}</p>`
             : `
-          <div class="table-wrapper" tabindex="0" role="region" aria-label="${esc(pick('混合检索结果', 'Hybrid Retrieval Results'))}">
-            <table class="responsive-table">
-              <thead>
-                <tr>
-                  <th>${pick('笔记', 'Note')}</th>
-                  <th>${lblFinalScore}</th>
-                  <th>${lblChannelBreakdown}</th>
-                  <th>${lblFreshness}</th>
-                </tr>
-              </thead>
-              <tbody>
-                ${res.recall.hits
-                  .map((h) => {
-                    const parts: string[] = [];
-                    if (h.score.bm25Rank !== undefined) parts.push(`BM25 #${h.score.bm25Rank}`);
-                    if (h.score.trigramRank !== undefined) parts.push(`Trigram #${h.score.trigramRank}`);
-                    if (h.score.vectorScore !== undefined) parts.push(`Vector ${h.score.vectorScore}`);
-                    if (h.score.pprScore !== undefined) parts.push(`PPR ${h.score.pprScore}`);
-                    if (h.score.projectBoost > 1) parts.push(`CWD ×${h.score.projectBoost}`);
-                    const viaEdges =
-                      h.connectedVia && h.connectedVia.length > 0
-                        ? `<div class="row-meta">${pick('图谱边：', 'Edges: ')}${h.connectedVia.map((e) => `${esc(e.fromTitle)} --${esc(e.relationType)}-->`).join(', ')}</div>`
-                        : '';
-                    return `
-                      <tr>
-                        <th>
-                          <div>${esc(h.title)}</div>
-                          <div class="row-meta mono">${esc(h.relPath)} · ${esc(h.domain)}/${esc(h.type)}</div>
-                        </th>
-                        <td data-label="${esc(lblFinalScore)}" class="mono">${h.score.finalScore}</td>
-                        <td data-label="${esc(lblChannelBreakdown)}">
-                          <div class="mono">${esc(parts.join(' · ') || h.matchedVia.join('+'))}</div>
-                          ${viaEdges}
-                          <div class="row-meta">${esc(h.snippet)}</div>
-                        </td>
-                        <td data-label="${esc(lblFreshness)}">
-                          <div class="row-meta mono">${pick(`访问 ${h.accessCount} 次 · ${h.staleDays}d`, `${h.accessCount} hits · ${h.staleDays}d`)}</div>
-                          <button type="button" class="btn btn-sm" style="margin-top:0.35rem;" data-action="preview-note" data-preview-source="recall" data-target="${esc(h.relPath)}">${pick('预览全文', 'Preview')}</button>
-                        </td>
-                      </tr>
-                    `;
-                  })
-                  .join('')}
-              </tbody>
-            </table>
+          <div class="card-list" role="list" aria-label="${esc(pick('混合检索结果', 'Hybrid Retrieval Results'))}">
+            ${res.recall.hits
+              .map((h) => {
+                const parts: string[] = [];
+                if (h.score.bm25Rank !== undefined) parts.push(`BM25 #${h.score.bm25Rank}`);
+                if (h.score.trigramRank !== undefined) parts.push(`Trigram #${h.score.trigramRank}`);
+                if (h.score.vectorScore !== undefined) parts.push(`Vector ${h.score.vectorScore}`);
+                if (h.score.pprScore !== undefined) parts.push(`PPR ${h.score.pprScore}`);
+                if (h.score.projectBoost > 1) parts.push(`CWD ×${h.score.projectBoost}`);
+                const viaEdges =
+                  h.connectedVia && h.connectedVia.length > 0
+                    ? `<div class="row-meta">${pick('图谱边：', 'Edges: ')}${h.connectedVia.map((e) => `${esc(e.fromTitle)} --${esc(e.relationType)}-->`).join(', ')}</div>`
+                    : '';
+                const barPct = Math.max(8, Math.min(100, Math.round(((Number(h.score.finalScore) || 0) / maxHitScore) * 100)));
+                return `
+                  <article class="recall-hit-card" role="listitem">
+                    <div class="recall-hit-top">
+                      <div>
+                        <div class="recall-hit-title">${esc(h.title)}</div>
+                        <div class="row-meta mono">${esc(h.relPath)} · ${esc(h.domain)}/${esc(h.type)}</div>
+                      </div>
+                      <div class="recall-score-box" title="${esc(pick('综合得分', 'Final score'))}">
+                        <div class="recall-score-bar" aria-hidden="true">
+                          <div class="recall-score-fill" style="width: ${barPct}%;"></div>
+                        </div>
+                        <span class="recall-score-val">${h.score.finalScore}</span>
+                      </div>
+                    </div>
+                    <div class="recall-channels">${esc(parts.join(' · ') || h.matchedVia.join('+'))}</div>
+                    ${viaEdges}
+                    <div class="recall-snippet">${esc(h.snippet)}</div>
+                    <div class="recall-hit-foot">
+                      <span class="row-meta mono" style="margin:0;">${pick(`访问 ${h.accessCount} 次 · 距今 ${h.staleDays} 天`, `${h.accessCount} hits · ${h.staleDays}d ago`)}</span>
+                      <button type="button" class="btn btn-sm" data-action="preview-note" data-preview-source="recall" data-target="${esc(h.relPath)}">${pick('预览全文', 'Preview')}</button>
+                    </div>
+                  </article>
+                `;
+              })
+              .join('')}
           </div>
         `
         }
@@ -2260,10 +2690,6 @@ function updateHistoryListRegionDom(): void {
 }
 
 function renderArchivePanel(): string {
-  const lblStatus = pick('状态', 'Status');
-  const lblUpdated = pick('更新时间', 'Updated');
-  const lblActions = pick('操作', 'Actions');
-
   return `
     <section class="section-block">
       <div class="section-head">
@@ -2291,42 +2717,28 @@ function renderArchivePanel(): string {
           : archiveItems.length === 0
             ? `<p class="muted">${pick('当前没有归档或已替代的记忆，Vault 非常洁净。', 'No archived or superseded notes right now. Your vault is clean.')}</p>`
             : `
-        <div class="table-wrapper" tabindex="0" role="region" aria-label="${esc(pick('归档笔记列表', 'Archived Notes'))}">
-          <table class="responsive-table">
-            <thead>
-              <tr>
-                <th>${pick('标题与路径', 'Title & Path')}</th>
-                <th>${lblStatus}</th>
-                <th>${lblUpdated}</th>
-                <th>${lblActions}</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${archiveItems
-                .map(
-                  (item) => `
-                <tr>
-                  <th>
-                    <div>${esc(item.title)}</div>
-                    <div class="row-meta mono">${esc(item.relPath)}</div>
-                  </th>
-                  <td data-label="${esc(lblStatus)}">
-                    <span class="mono">${esc(item.status)}</span>
-                    ${item.supersededBy ? `<div class="row-meta">${pick('替代者：', 'Superseded by: ')}${esc(item.supersededBy)}</div>` : ''}
-                  </td>
-                  <td data-label="${esc(lblUpdated)}" class="mono">${formatShortDate(item.updated)}</td>
-                  <td data-label="${esc(lblActions)}">
-                    <div class="action-row">
-                      <button type="button" class="btn btn-sm" data-action="preview-note" data-preview-source="archive" data-target="${esc(item.relPath)}">${pick('预览', 'Preview')}</button>
-                      <button type="button" class="btn btn-sm btn-primary" data-action="restore-archive" data-target="${esc(item.relPath)}" data-title="${esc(item.title)}">${pick('还原', 'Restore')}</button>
-                      <button type="button" class="btn btn-sm btn-danger" data-action="delete-archive" data-target="${esc(item.relPath)}" data-title="${esc(item.title)}">${pick('删除', 'Delete')}</button>
-                    </div>
-                  </td>
-                </tr>`,
-                )
-                .join('')}
-            </tbody>
-          </table>
+        <div class="card-list" role="list" aria-label="${esc(pick('归档笔记列表', 'Archived Notes'))}">
+          ${archiveItems
+            .map(
+              (item) => `
+            <article class="archive-card" role="listitem">
+              <div class="archive-card-main">
+                <div class="archive-card-title">${esc(item.title)}</div>
+                <div class="archive-card-meta">
+                  <span class="mono">${esc(item.relPath)}</span>
+                  <span class="mono">${esc(item.status)}</span>
+                  <span class="mono">${formatShortDate(item.updated)}</span>
+                  ${item.supersededBy ? `<span>${pick('替代者：', 'Superseded by: ')}${esc(item.supersededBy)}</span>` : ''}
+                </div>
+              </div>
+              <div class="action-row">
+                <button type="button" class="btn btn-sm" data-action="preview-note" data-preview-source="archive" data-target="${esc(item.relPath)}">${pick('预览', 'Preview')}</button>
+                <button type="button" class="btn btn-sm btn-primary" data-action="restore-archive" data-target="${esc(item.relPath)}" data-title="${esc(item.title)}">${pick('还原', 'Restore')}</button>
+                <button type="button" class="btn btn-sm btn-danger" data-action="delete-archive" data-target="${esc(item.relPath)}" data-title="${esc(item.title)}">${pick('删除', 'Delete')}</button>
+              </div>
+            </article>`,
+            )
+            .join('')}
         </div>
       `
       }
@@ -2462,11 +2874,37 @@ function render(): void {
   }
 
   const locale = getUiLocale();
-  const navItems: { id: NavTab; label: string }[] = [
-    { id: 'overview', label: pick('概览与运维', 'Overview') },
-    { id: 'models', label: pick('模型与密钥', 'Models') },
-    { id: 'recall', label: pick('检索实验室', 'Recall') },
-    { id: 'archive', label: pick('归档与回滚', 'Archive') },
+  const navItems: { id: NavTab; label: string; shortLabel: string; icon: string }[] = [
+    {
+      id: 'overview',
+      label: pick('概览与运维', 'Overview'),
+      shortLabel: pick('概览', 'Overview'),
+      icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>',
+    },
+    {
+      id: 'graph',
+      label: pick('知识图谱', 'Graph'),
+      shortLabel: pick('图谱', 'Graph'),
+      icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6.5" r="2.5"/><circle cx="12" cy="18" r="2.8"/><circle cx="18.5" cy="16.5" r="2"/><line x1="8.2" y1="7" x2="15.6" y2="6.6"/><line x1="7.2" y1="8.2" x2="10.8" y2="15.5"/><line x1="16.8" y1="8.6" x2="13.4" y2="15.6"/><line x1="14.7" y1="17.5" x2="16.6" y2="16.9"/></svg>',
+    },
+    {
+      id: 'models',
+      label: pick('模型与密钥', 'Models'),
+      shortLabel: pick('模型', 'Models'),
+      icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>',
+    },
+    {
+      id: 'recall',
+      label: pick('检索实验室', 'Recall'),
+      shortLabel: pick('检索', 'Recall'),
+      icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7.5"/><line x1="20.5" y1="20.5" x2="16.3" y2="16.3"/></svg>',
+    },
+    {
+      id: 'archive',
+      label: pick('归档与回滚', 'Archive'),
+      shortLabel: pick('归档', 'Archive'),
+      icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>',
+    },
   ];
 
   const wsVaults = state.workspaceVaults ?? [];
@@ -2476,34 +2914,79 @@ function render(): void {
     <div class="topbar-sticky">
       <header class="topbar">
         <div class="topbar-inner">
-          <div class="brand">
-            <svg class="brand-logo" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="24" height="24" fill="none" aria-hidden="true">
-              <defs>
-                <radialGradient id="brand-obs-bg" cx="38%" cy="28%" r="76%"><stop offset="0%" stop-color="#171226"/><stop offset="100%" stop-color="#08070D"/></radialGradient>
-                <linearGradient id="brand-obs-l" x1="28" y1="64" x2="52" y2="22" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#110D1D"/><stop offset="100%" stop-color="#27144D"/></linearGradient>
-                <linearGradient id="brand-obs-r" x1="52" y1="22" x2="76" y2="106" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#4C1D95"/><stop offset="100%" stop-color="#160F29"/></linearGradient>
-                <linearGradient id="brand-obs-d" x1="34" y1="53.5" x2="75" y2="57" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.88"/><stop offset="100%" stop-color="#A78BFA" stop-opacity="0.16"/></linearGradient>
-              </defs>
-              <rect x="2" y="2" width="124" height="124" rx="28" fill="url(#brand-obs-bg)" stroke="#A78BFA" stroke-opacity="0.24" stroke-width="2"/>
-              <line x1="12" y1="63" x2="34" y2="53.5" stroke="#F5F3FF" stroke-width="2.6" stroke-linecap="round"/>
-              <polygon points="52,22 28,64 52,106" fill="url(#brand-obs-l)"/>
-              <polygon points="52,22 76,64 52,106" fill="url(#brand-obs-r)"/>
-              <polygon points="34,53.5 67.4,48.9 75.3,62.7" fill="url(#brand-obs-d)" opacity="0.46"/>
-              <line x1="52" y1="23" x2="52" y2="105" stroke="#EDE9FE" stroke-width="1.4" opacity="0.35"/>
-              <polygon points="52,22 76,64 52,106 28,64" stroke="#EDE9FE" stroke-width="2.4" stroke-linejoin="miter"/>
-              <line x1="67.4" y1="48.9" x2="105" y2="46" stroke="#F5F3FF" stroke-width="2.4"/>
-              <line x1="70.0" y1="53.5" x2="114" y2="61" stroke="#DDD6FE" stroke-width="2.4"/>
-              <line x1="72.6" y1="58.1" x2="103" y2="75" stroke="#A78BFA" stroke-width="2.4"/>
-              <line x1="75.3" y1="62.7" x2="112" y2="90" stroke="#7C3AED" stroke-width="2.4"/>
-              <g stroke="#DDD6FE" stroke-width="1.3" opacity="0.45"><line x1="105" y1="46" x2="114" y2="61"/><line x1="114" y1="61" x2="103" y2="75"/><line x1="103" y1="75" x2="112" y2="90"/></g>
-              <polygon points="105,41.4 109.6,46 105,50.6 100.4,46" fill="#F5F3FF"/>
-              <polygon points="114,55.5 119.5,61 114,66.5 108.5,61" fill="#DDD6FE"/>
-              <polygon points="103,70.4 107.6,75 103,79.6 98.4,75" fill="#A78BFA"/>
-              <polygon points="112,85.7 116.3,90 112,94.3 107.7,90" fill="#7C3AED"/>
-            </svg>
-            <span class="brand-wordmark">Obsidiary</span>
-            <span class="brand-surface">${transport.mode === 'mcp-app' ? 'MCP App' : 'Local Web'}</span>
+          <div class="topbar-left">
+            <div class="brand">
+              <span class="brand-logo-wrap" aria-hidden="true">
+                <svg class="brand-logo brand-logo-dark" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="26" height="26" fill="none">
+                  <defs>
+                    <radialGradient id="brand-obs-bg" cx="38%" cy="28%" r="76%"><stop offset="0%" stop-color="#171226"/><stop offset="100%" stop-color="#08070D"/></radialGradient>
+                    <linearGradient id="brand-obs-l" x1="28" y1="64" x2="52" y2="22" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#110D1D"/><stop offset="100%" stop-color="#27144D"/></linearGradient>
+                    <linearGradient id="brand-obs-r" x1="52" y1="22" x2="76" y2="106" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#4C1D95"/><stop offset="100%" stop-color="#160F29"/></linearGradient>
+                    <linearGradient id="brand-obs-d" x1="34" y1="53.5" x2="75" y2="57" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.88"/><stop offset="100%" stop-color="#A78BFA" stop-opacity="0.16"/></linearGradient>
+                  </defs>
+                  <rect x="2" y="2" width="124" height="124" rx="28" fill="url(#brand-obs-bg)" stroke="#A78BFA" stroke-opacity="0.28" stroke-width="2"/>
+                  <line x1="12" y1="63" x2="34" y2="53.5" stroke="#F5F3FF" stroke-width="2.6" stroke-linecap="round"/>
+                  <polygon points="52,22 28,64 52,106" fill="url(#brand-obs-l)"/>
+                  <polygon points="52,22 76,64 52,106" fill="url(#brand-obs-r)"/>
+                  <polygon points="34,53.5 67.4,48.9 75.3,62.7" fill="url(#brand-obs-d)" opacity="0.46"/>
+                  <line x1="52" y1="23" x2="52" y2="105" stroke="#EDE9FE" stroke-width="1.4" opacity="0.35"/>
+                  <polygon points="52,22 76,64 52,106 28,64" stroke="#EDE9FE" stroke-width="2.4" stroke-linejoin="miter"/>
+                  <line x1="67.4" y1="48.9" x2="105" y2="46" stroke="#F5F3FF" stroke-width="2.4"/>
+                  <line x1="70.0" y1="53.5" x2="114" y2="61" stroke="#DDD6FE" stroke-width="2.4"/>
+                  <line x1="72.6" y1="58.1" x2="103" y2="75" stroke="#A78BFA" stroke-width="2.4"/>
+                  <line x1="75.3" y1="62.7" x2="112" y2="90" stroke="#7C3AED" stroke-width="2.4"/>
+                  <g stroke="#DDD6FE" stroke-width="1.3" opacity="0.45"><line x1="105" y1="46" x2="114" y2="61"/><line x1="114" y1="61" x2="103" y2="75"/><line x1="103" y1="75" x2="112" y2="90"/></g>
+                  <polygon points="105,41.4 109.6,46 105,50.6 100.4,46" fill="#F5F3FF"/>
+                  <polygon points="114,55.5 119.5,61 114,66.5 108.5,61" fill="#DDD6FE"/>
+                  <polygon points="103,70.4 107.6,75 103,79.6 98.4,75" fill="#A78BFA"/>
+                  <polygon points="112,85.7 116.3,90 112,94.3 107.7,90" fill="#7C3AED"/>
+                </svg>
+                <svg class="brand-logo brand-logo-light" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="26" height="26" fill="none">
+                  <defs>
+                    <linearGradient id="brand-obs-dl" x1="34" y1="53.5" x2="75" y2="57" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.88"/><stop offset="100%" stop-color="#C4B5FD" stop-opacity="0.18"/></linearGradient>
+                  </defs>
+                  <line x1="7" y1="65" x2="34" y2="53.5" stroke="#4C1D95" stroke-width="2.6" stroke-linecap="round"/>
+                  <polygon points="52,22 28,64 52,106" fill="#2E1065"/>
+                  <polygon points="52,22 76,64 52,106" fill="#4C1D95"/>
+                  <polygon points="34,53.5 67.4,48.9 75.3,62.7" fill="url(#brand-obs-dl)" opacity="0.52"/>
+                  <line x1="52" y1="23" x2="52" y2="105" stroke="#DDD6FE" stroke-width="1.4" opacity="0.35"/>
+                  <polygon points="52,22 76,64 52,106 28,64" stroke="#5B21B6" stroke-width="2.4" stroke-linejoin="miter"/>
+                  <line x1="67.4" y1="48.9" x2="107" y2="46" stroke="#4C1D95" stroke-width="2.4"/>
+                  <line x1="70.0" y1="53.5" x2="116" y2="61" stroke="#6D28D9" stroke-width="2.4"/>
+                  <line x1="72.6" y1="58.1" x2="105" y2="75" stroke="#7C3AED" stroke-width="2.4"/>
+                  <line x1="75.3" y1="62.7" x2="114" y2="90" stroke="#8B5CF6" stroke-width="2.4"/>
+                  <g stroke="#7C3AED" stroke-width="1.3" opacity="0.48"><line x1="107" y1="46" x2="116" y2="61"/><line x1="116" y1="61" x2="105" y2="75"/><line x1="105" y1="75" x2="114" y2="90"/></g>
+                  <polygon points="107,41.4 111.6,46 107,50.6 102.4,46" fill="#4C1D95"/>
+                  <polygon points="116,55.5 121.5,61 116,66.5 110.5,61" fill="#6D28D9"/>
+                  <polygon points="105,70.4 109.6,75 105,79.6 100.4,75" fill="#7C3AED"/>
+                  <polygon points="114,85.7 118.3,90 114,94.3 109.7,90" fill="#8B5CF6"/>
+                </svg>
+              </span>
+              <span class="brand-wordmark">Obsidiary</span>
+            </div>
+
+            <span class="topbar-divider" aria-hidden="true"></span>
+
+            <div class="vault-inline" data-scope="${activeWs ? 'local' : 'global'}" role="region" aria-label="${esc(pick('记忆库作用域切换', 'Vault scope switcher'))}">
+              <span class="vault-dot" aria-hidden="true"></span>
+              <label for="vault-switcher" class="visually-hidden">${pick('当前记忆库', 'Active Vault')}</label>
+              <select id="vault-switcher" name="vaultId" class="vault-select" title="${esc(activeWs ? `${activeWs.slug} · ${activeWs.workspacePath}` : pick('全局公共库（ObsidiaryVault）', 'Global Vault (ObsidiaryVault)'))}">
+                <option value="global" ${activeVaultId === 'global' ? 'selected' : ''}>${pick('全局公共库', 'Global Vault')}${wsVaults.length > 0 ? ` (${wsVaults.length})` : ''}</option>
+                ${wsVaults
+                  .map(
+                    (v) => `
+                  <option value="${esc(v.slug)}" ${activeVaultId === v.slug ? 'selected' : ''}>
+                    @${esc(v.slug)}${v.strictLock ? ' 🔒' : ''} · ${pick(`${v.activeNotes} 篇`, `${v.activeNotes}n`)} (${formatWsCompactSummary(v)})
+                  </option>`,
+                  )
+                  .join('')}
+              </select>
+              <button type="button" class="vault-mgr-btn" data-action="open-vault-manager" title="${esc(pick('管理工作区专属库', 'Manage Workspace Vaults'))}" aria-label="${esc(pick('管理工作区专属库', 'Manage Workspace Vaults'))}">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><line x1="12" y1="11" x2="12" y2="17"/><line x1="9" y1="14" x2="15" y2="14"/></svg>
+              </button>
+            </div>
           </div>
+
           <nav class="nav-bar" aria-label="${esc(pick('主导航', 'Primary'))}">
             ${navItems
               .map(
@@ -2513,63 +2996,44 @@ function render(): void {
                 class="nav-item"
                 data-nav="${item.id}"
                 ${activeTab === item.id ? 'aria-current="page"' : ''}
-              >${item.label}</button>`,
+              >${item.icon}<span class="nav-label-full">${item.label}</span><span class="nav-label-short">${item.shortLabel}</span></button>`,
               )
               .join('')}
           </nav>
+
           <div class="topbar-actions">
+            ${
+              transport.mode === 'mcp-app'
+                ? `<button type="button" class="btn btn-sm" data-action="open-web-ui" ${busyKeys.has('open-web') ? 'disabled' : ''}>${busyKeys.has('open-web') ? pick('打开中...', 'Opening...') : pick('网页版 ↗', 'Web ↗')}</button>`
+                : `<button type="button" class="icon-btn theme-toggle-btn" data-action="toggle-theme" title="${esc(pick('切换浅色 / 深色主题', 'Toggle light / dark theme'))}">
+                    <span class="theme-icon-sun">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+                      <span class="visually-hidden">${pick('切换到浅色模式', 'Switch to light theme')}</span>
+                    </span>
+                    <span class="theme-icon-moon">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+                      <span class="visually-hidden">${pick('切换到深色模式', 'Switch to dark theme')}</span>
+                    </span>
+                  </button>`
+            }
             <div class="lang-switch" role="group" aria-label="${esc(pick('切换界面语言', 'Switch interface language'))}">
               <button type="button" class="lang-btn" data-set-locale="zh-CN" lang="zh-CN" aria-pressed="${locale === 'zh-CN' ? 'true' : 'false'}">中</button>
               <button type="button" class="lang-btn" data-set-locale="en" lang="en" aria-pressed="${locale === 'en' ? 'true' : 'false'}">EN</button>
             </div>
-            <button type="button" class="btn btn-sm topbar-refresh-btn" data-action="refresh-all" ${busyKeys.has('refresh') ? 'disabled' : ''}>
-              ${pick('刷新', 'Refresh')}
+            <button type="button" class="icon-btn topbar-refresh-btn" data-action="refresh-all" title="${esc(pick('刷新最新状态', 'Refresh status'))}" aria-label="${esc(pick('刷新', 'Refresh'))}" ${busyKeys.has('refresh') ? 'disabled' : ''}>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
             </button>
           </div>
         </div>
       </header>
     </div>
 
-    <div class="vault-bar" role="region" aria-label="${esc(pick('记忆库作用域切换', 'Vault scope switcher'))}">
-      <div class="vault-bar-inner">
-        <div class="vault-bar-left">
-          <label for="vault-switcher" class="vault-bar-label">${pick('当前库', 'Vault')}</label>
-          <select id="vault-switcher" name="vaultId" class="vault-select">
-            <option value="global" ${activeVaultId === 'global' ? 'selected' : ''}>${pick('全局公共库（ObsidiaryVault）', 'Global Vault (ObsidiaryVault)')}</option>
-            ${wsVaults
-              .map(
-                (v) => `
-              <option value="${esc(v.slug)}" ${activeVaultId === v.slug ? 'selected' : ''}>
-                @${esc(v.slug)} · ${formatWsCompactSummary(v)}${v.strictLock ? pick(' · 已锁死', ' · Locked') : ''} (${pick(`${v.activeNotes} 篇`, `${v.activeNotes} notes`)})
-              </option>`,
-              )
-              .join('')}
-          </select>
-          ${
-            activeWs
-              ? `<span class="vault-scope-meta" data-scope="local" title="${esc(activeWs.workspacePath)}">${pick('绑定', 'Bound')} <span class="mono">${esc(activeWs.workspacePath)}</span></span>`
-              : `<span class="vault-scope-meta" data-scope="global">${pick(`专属库 ${wsVaults.length} 个`, `${wsVaults.length} workspace vault${wsVaults.length === 1 ? '' : 's'}`)}</span>`
-          }
-        </div>
-        <div class="action-row" style="gap: 0.4rem;">
-          ${
-            activeWs
-              ? `<button type="button" class="btn btn-sm" data-action="switch-global-vault">${pick('回全局库', 'Global Vault')}</button>`
-              : ''
-          }
-          <button type="button" class="btn btn-sm" data-action="open-vault-manager">${pick('管理专属库', 'Manage Vaults')}</button>
-          ${
-            transport.mode === 'mcp-app'
-              ? `<button type="button" class="btn btn-sm" data-action="open-web-ui" ${busyKeys.has('open-web') ? 'disabled' : ''}>${busyKeys.has('open-web') ? pick('打开中...', 'Opening...') : pick('网页版 ↗', 'Web UI ↗')}</button>`
-              : ''
-          }
-        </div>
-      </div>
-    </div>
-
     <main class="workspace">
       <div class="view-panel" ${activeTab !== 'overview' ? 'hidden' : ''}>
         ${activeTab === 'overview' ? renderOverviewPanel(state) : ''}
+      </div>
+      <div class="view-panel" ${activeTab !== 'graph' ? 'hidden' : ''}>
+        ${activeTab === 'graph' ? renderGraphPanel(state) : ''}
       </div>
       <div class="view-panel" ${activeTab !== 'models' ? 'hidden' : ''}>
         ${activeTab === 'models' ? renderModelsPanel(state) : ''}
@@ -2582,6 +3046,12 @@ function render(): void {
       </div>
     </main>
   `;
+
+  if (activeTab === 'graph') {
+    mountGalaxyGraph();
+  } else {
+    destroyGalaxyEngine();
+  }
 
   bindEvents();
 }
@@ -3029,6 +3499,13 @@ function renderVaultManagerModalBody(): void {
 async function switchActiveVault(nextVaultId: string): Promise<void> {
   if (nextVaultId === activeVaultId) return;
   activeVaultId = nextVaultId;
+  destroyGalaxyEngine();
+  graphSnapshot = null;
+  graphLoaded = false;
+  graphDomainFilter = null;
+  graphSearchQuery = '';
+  graphPprResult = null;
+  graphSelectedNode = null;
   archiveLoaded = false;
   recallResult = null;
   lastOpsMessage = null;
@@ -3043,13 +3520,20 @@ async function switchActiveVault(nextVaultId: string): Promise<void> {
   selectedCommitDetail = null;
   await withBusy('refresh', async () => {
     await loadDashboardState(true);
-    if (activeTab === 'archive') {
+    if (activeTab === 'graph') {
+      await loadGraphSnapshot();
+    } else if (activeTab === 'archive') {
       await loadArchiveAndGit();
     }
   }).catch((err) => showToast(formatError(err), 'error'));
 }
 
 function bindEvents(): void {
+  // Topbar persistent light/dark theme toggle
+  document.querySelector('[data-action="toggle-theme"]')?.addEventListener('click', () => {
+    toggleStandaloneColorScheme();
+  });
+
   // Language toggle buttons in topbar
   document.querySelectorAll<HTMLButtonElement>('[data-set-locale]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -3110,7 +3594,11 @@ function bindEvents(): void {
       if (target === activeTab) return;
       activeTab = target;
       render();
-      if (target === 'models' && !draftDirty) {
+      if (target === 'graph' && !graphLoaded) {
+        void withBusy('graph', () => loadGraphSnapshot()).catch((err) => {
+          showToast(formatError(err), 'error');
+        });
+      } else if (target === 'models' && !draftDirty) {
         void withBusy('refresh', () => loadDashboardState(true)).catch(() => undefined);
       } else if (target === 'archive' && !archiveLoaded) {
         void withBusy('archive', () => loadArchiveAndGit()).catch((err) => {
@@ -3141,11 +3629,142 @@ function bindEvents(): void {
     btn.addEventListener('click', () => {
       void withBusy('refresh', async () => {
         await loadDashboardState(true);
-        if (activeTab === 'archive') await loadArchiveAndGit();
+        if (activeTab === 'graph') await loadGraphSnapshot();
+        else if (activeTab === 'archive') await loadArchiveAndGit();
         showToast(pick('已从本机配置与 Vault 刷新最新状态', 'Refreshed latest status from local config and Vault'), 'ok');
       }).catch((err) => showToast(formatError(err), 'error'));
     });
   });
+
+  // Galaxy Graph controls
+  const graphSearchInput = document.getElementById('graph-search-input') as HTMLInputElement | null;
+  graphSearchInput?.addEventListener('input', () => {
+    graphSearchQuery = graphSearchInput.value;
+    if (!graphSearchQuery.trim() && graphPprResult) {
+      graphPprResult = null;
+      galaxyEngine?.setPprTrace(null);
+      updateGraphHudDom();
+      updateGraphInspectorDom();
+    }
+    galaxyEngine?.setOptions({ searchFilter: graphPprResult ? '' : graphSearchQuery });
+  });
+
+  document.getElementById('graph-ppr-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const q = (graphSearchInput?.value ?? graphSearchQuery).trim();
+    graphSearchQuery = q;
+    if (!q) {
+      graphPprResult = null;
+      galaxyEngine?.setPprTrace(null);
+      galaxyEngine?.setOptions({ searchFilter: '' });
+      galaxyEngine?.fitToView(true);
+      updateGraphHudDom();
+      updateGraphInspectorDom();
+      return;
+    }
+    const targetVault = activeVaultId;
+    void (async () => {
+      const submitBtn = document.querySelector<HTMLButtonElement>('#graph-ppr-form button[type="submit"]');
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = pick('激活中...', 'Tracing...');
+      }
+      try {
+        const res = await transport.call<RecallSimulationResponse>('simulate_recall', {
+          query: q,
+          depth: 2,
+          includeArchived: graphIncludeArchived,
+          includePrivate: false,
+          ...(targetVault !== 'global' ? { vaultId: targetVault } : {}),
+        });
+        if (targetVault !== activeVaultId || activeTab !== 'graph') return;
+        graphPprResult = res;
+        galaxyEngine?.setOptions({ searchFilter: '' });
+        galaxyEngine?.setPprTrace(res);
+        updateGraphHudDom();
+        updateGraphInspectorDom();
+        if (res.recall.hits.length === 0) {
+          showToast(pick('未命中相关星体节点，请尝试换个关键词。', 'No matching nodes activated. Try another query.'), 'info');
+        }
+      } finally {
+        if (submitBtn && submitBtn.isConnected) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = pick('PPR 激活', 'Trace PPR');
+        }
+        // Ensure Clear button appears when active
+        if (activeTab === 'graph' && !document.querySelector('[data-graph-action="clear-ppr"]') && (graphPprResult || graphSearchQuery)) {
+          const form = document.getElementById('graph-ppr-form');
+          if (form) {
+            const clearBtn = document.createElement('button');
+            clearBtn.type = 'button';
+            clearBtn.className = 'btn btn-sm';
+            clearBtn.dataset.graphAction = 'clear-ppr';
+            clearBtn.textContent = pick('清除', 'Clear');
+            clearBtn.addEventListener('click', () => {
+              graphSearchQuery = '';
+              graphPprResult = null;
+              if (graphSearchInput) graphSearchInput.value = '';
+              galaxyEngine?.setPprTrace(null);
+              galaxyEngine?.setOptions({ searchFilter: '' });
+              galaxyEngine?.fitToView(true);
+              clearBtn.remove();
+              updateGraphHudDom();
+              updateGraphInspectorDom();
+            });
+            form.appendChild(clearBtn);
+          }
+        }
+      }
+    })().catch((err) => showToast(formatError(err), 'error'));
+  });
+
+  document.querySelector('[data-graph-action="clear-ppr"]')?.addEventListener('click', () => {
+    graphSearchQuery = '';
+    graphPprResult = null;
+    if (graphSearchInput) graphSearchInput.value = '';
+    galaxyEngine?.setPprTrace(null);
+    galaxyEngine?.setOptions({ searchFilter: '' });
+    galaxyEngine?.fitToView(true);
+    document.querySelector('[data-graph-action="clear-ppr"]')?.remove();
+    updateGraphHudDom();
+    updateGraphInspectorDom();
+  });
+
+  document.querySelectorAll<HTMLButtonElement>('[data-graph-toggle]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const kind = btn.dataset.graphToggle;
+      if (kind === 'mentions') {
+        graphIncludeMentions = !graphIncludeMentions;
+        btn.setAttribute('aria-pressed', graphIncludeMentions ? 'true' : 'false');
+        galaxyEngine?.setOptions({ showMentions: graphIncludeMentions });
+        updateGraphHudDom();
+        updateGraphInspectorDom();
+      } else if (kind === 'pulses') {
+        graphAnimatePulses = !graphAnimatePulses;
+        btn.setAttribute('aria-pressed', graphAnimatePulses ? 'true' : 'false');
+        galaxyEngine?.setOptions({ animatePulses: graphAnimatePulses });
+      } else if (kind === 'archived') {
+        graphIncludeArchived = !graphIncludeArchived;
+        void withBusy('graph', () => loadGraphSnapshot()).catch((err) => showToast(formatError(err), 'error'));
+      }
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>('[data-graph-domain]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const dom = btn.dataset.graphDomain || null;
+      graphDomainFilter = graphDomainFilter === dom ? null : dom;
+      document.querySelectorAll<HTMLButtonElement>('[data-graph-domain]').forEach((el) => {
+        el.setAttribute('aria-pressed', el.dataset.graphDomain === graphDomainFilter ? 'true' : 'false');
+      });
+      galaxyEngine?.setOptions({ domainFilter: graphDomainFilter });
+    });
+  });
+
+  document.querySelector('[data-graph-action="zoom-in"]')?.addEventListener('click', () => galaxyEngine?.zoomBy(1.28));
+  document.querySelector('[data-graph-action="zoom-out"]')?.addEventListener('click', () => galaxyEngine?.zoomBy(0.78));
+  document.querySelector('[data-graph-action="fit"]')?.addEventListener('click', () => galaxyEngine?.fitToView(true));
+  document.querySelector('[data-graph-action="reheat"]')?.addEventListener('click', () => galaxyEngine?.reheatLayout());
 
   document.querySelector('[data-action="op-embed"]')?.addEventListener('click', () => {
     void withBusy(
@@ -4195,11 +4814,17 @@ async function boot(): Promise<void> {
   wireDialogFallbacks();
   wireValidationSync();
 
-  // Honor ?tab=overview|models|recall|archive and ?vault=<slug> deep links (e.g. from MCP App Web UI launcher)
+  // Honor ?tab=overview|graph|models|recall|archive and ?vault=<slug> deep links
   try {
     const sp = new URLSearchParams(window.location.search);
     const tabParam = sp.get('tab');
-    if (tabParam === 'overview' || tabParam === 'models' || tabParam === 'recall' || tabParam === 'archive') {
+    if (
+      tabParam === 'overview' ||
+      tabParam === 'graph' ||
+      tabParam === 'models' ||
+      tabParam === 'recall' ||
+      tabParam === 'archive'
+    ) {
       activeTab = tabParam;
     }
     const vaultParam = sp.get('vault')?.trim();
@@ -4210,7 +4835,7 @@ async function boot(): Promise<void> {
     // ignore malformed query string
   }
 
-  // Listen for cross-tab color-scheme and locale updates in standalone browser mode
+  // Listen for cross-tab color-scheme, OS preference, and locale updates in standalone browser mode
   if (transport.mode === 'web-http') {
     window.addEventListener('storage', (e) => {
       if (e.key === 'obsidiary-color-scheme') {
@@ -4223,6 +4848,16 @@ async function boot(): Promise<void> {
         switchUiLocale(readStoredLocalePreference(), { persist: false, quiet: true });
       }
     });
+    try {
+      const mql = window.matchMedia('(prefers-color-scheme: dark)');
+      mql.addEventListener('change', () => {
+        if (activeTab === 'models' && !draftDirty) {
+          render();
+        }
+      });
+    } catch {
+      // ignore unsupported matchMedia listener
+    }
   }
 
   transport.onInitialState((payload) => {
@@ -4258,6 +4893,7 @@ async function boot(): Promise<void> {
       const initialTab = (payload as { initialTab?: unknown }).initialTab;
       if (
         initialTab === 'overview' ||
+        initialTab === 'graph' ||
         initialTab === 'models' ||
         initialTab === 'recall' ||
         initialTab === 'archive'
@@ -4265,7 +4901,9 @@ async function boot(): Promise<void> {
         activeTab = initialTab;
       }
       render();
-      if (activeTab === 'archive' && !archiveLoaded) {
+      if (activeTab === 'graph' && !graphLoaded) {
+        void withBusy('graph', () => loadGraphSnapshot()).catch(() => undefined);
+      } else if (activeTab === 'archive' && !archiveLoaded) {
         void withBusy('archive', () => loadArchiveAndGit()).catch(() => undefined);
       }
     }
@@ -4285,7 +4923,9 @@ async function boot(): Promise<void> {
         }
       }
     }
-    if (activeTab === 'archive' && !archiveLoaded) {
+    if (activeTab === 'graph' && !graphLoaded) {
+      await loadGraphSnapshot();
+    } else if (activeTab === 'archive' && !archiveLoaded) {
       await loadArchiveAndGit();
     }
     render();

@@ -770,6 +770,95 @@ test('Control plane single-file dashboard embeds CN/EN bilingual switcher and ac
   assert.match(html, /navigator\.languages/);
   // H4 CSP regression: enable Zod v4 jitless mode before client bundle to avoid new Function("") CSP violation
   assert.match(html, /__zod_globalConfig[\s\S]*jitless:\s*true/);
+  // Stage 27 Obsidian Prism redesign regressions: persistent topbar light/dark toggle, dual logo, card-based overview
+  assert.match(html, /data-action="toggle-theme"/);
+  assert.match(html, /brand-logo-dark/);
+  assert.match(html, /brand-logo-light/);
+  assert.match(html, /client-matrix/);
+  assert.match(html, /dream-pipeline/);
+  assert.match(html, /doctor-accordion/);
+  // Stage 28 Obsidian Galaxy Knowledge Graph regressions
+  assert.match(html, /galaxy-canvas/);
+  assert.match(html, /graph-inspector/);
+  assert.match(html, /Obsidian Galaxy Knowledge Graph/);
+});
+
+test('Stage 28: get_graph_snapshot returns nodes, typed edges, mentions, and enforces private isolation', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'obsidiary-graph-snap-'));
+  const vaultPath = path.join(dir, 'vault');
+  const cfgPath = path.join(dir, 'config.json');
+
+  await withIsolatedConfigPath(cfgPath, async () => {
+    const config = resolveConfig({ vaultPath, gitAutoSnapshot: false, syncDshAgentsMd: false });
+    const service = new ObsidiaryService(config, undefined, { asyncGit: false, asyncEmbeddings: false });
+    try {
+      service.initVault({ initGit: false });
+      const hub = service.saveMemory({
+        title: 'Graph Core Engine',
+        domain: 'tech',
+        type: 'concept',
+        summary: 'Local SQLite + PPR graph hub',
+        content: 'Core engine powered by Node SQLite.',
+      });
+      const spoke = service.saveMemory({
+        title: 'Galaxy Renderer',
+        domain: 'project',
+        type: 'project',
+        project: 'galaxy',
+        summary: 'Zero-dependency Retina canvas renderer',
+        content: 'Renders Graph Core Engine interactively.',
+        relations: [{ type: 'depends_on', target: hub.title }],
+      });
+      service.saveMemory({
+        title: 'Secret Personal Diary',
+        domain: 'life',
+        type: 'fact',
+        visibility: 'private',
+        summary: 'Top secret private note',
+        content: 'Must never leak into default graph snapshot.',
+        relations: [{ type: 'related', target: hub.title }],
+      });
+      const archived = service.saveMemory({
+        title: 'Deprecated v0 Layout',
+        domain: 'tech',
+        type: 'decision',
+        summary: 'Old layout replaced by Galaxy',
+        content: 'Legacy static graph.',
+      });
+      service.deleteMemory({ target: archived.relPath, mode: 'archive', reason: 'replaced' });
+
+      const snap = (await handleControlPlaneAction(
+        { service, surface: 'web-http' },
+        'get_graph_snapshot',
+        {},
+      )) as {
+        nodes: { id: string; title: string; visibility: string; status: string }[];
+        edges: { srcId: string; dstId: string; relationType: string; kind: string }[];
+        stats: { totalNodes: number; explicitEdges: number };
+      };
+
+      assert.ok(snap.nodes.some((n) => n.id === hub.id), 'active hub note present');
+      assert.ok(snap.nodes.some((n) => n.id === spoke.id), 'active spoke note present');
+      assert.ok(!snap.nodes.some((n) => n.title === 'Secret Personal Diary'), 'private note strictly excluded by default');
+      assert.ok(!snap.nodes.some((n) => n.title === 'Deprecated v0 Layout'), 'archived note excluded by default');
+      assert.ok(
+        snap.edges.some((e) => e.srcId === spoke.id && e.dstId === hub.id && e.relationType === 'depends_on' && e.kind === 'explicit'),
+        'typed explicit edge preserved',
+      );
+      assert.equal(snap.stats.totalNodes, snap.nodes.length);
+
+      const withArchived = (await handleControlPlaneAction(
+        { service, surface: 'web-http' },
+        'get_graph_snapshot',
+        { includeArchived: true },
+      )) as { nodes: { title: string }[] };
+      assert.ok(withArchived.nodes.some((n) => n.title === 'Deprecated v0 Layout'), 'archived note shown when includeArchived=true');
+      assert.ok(!withArchived.nodes.some((n) => n.title === 'Secret Personal Diary'), 'private note still excluded when includeArchived=true');
+    } finally {
+      service.close();
+    }
+  });
+  fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test('Batch 1 (H4/C3): HTTP Control Plane emits per-request CSP nonce, frame-ancestors none, and injects meta tokens before scripts', async () => {

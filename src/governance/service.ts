@@ -3494,4 +3494,215 @@ export class ObsidiaryService {
       ...(gitRev ? { gitSnapshot: gitRev } : {}),
     };
   }
+
+  getGraphSnapshot(options?: {
+    includeArchived?: boolean;
+    includeMentions?: boolean;
+    includePrivate?: boolean;
+  }): {
+    nodes: {
+      id: string;
+      relPath: string;
+      title: string;
+      domain: string;
+      type: string;
+      project?: string;
+      status: string;
+      visibility: string;
+      pinned: boolean;
+      summary: string;
+      tags: string[];
+      accessCount: number;
+      hasEmbedding: boolean;
+      degree: number;
+      updated: string;
+    }[];
+    edges: {
+      srcId: string;
+      dstId: string;
+      relationType: string;
+      isTyped: boolean;
+      kind: 'explicit' | 'mention';
+      matchCount?: number;
+      validUntil?: string;
+    }[];
+    stats: {
+      totalNodes: number;
+      explicitEdges: number;
+      mentionEdges: number;
+      orphanCount: number;
+      domainCounts: Record<string, number>;
+    };
+  } {
+    this.ensureSynced(false);
+    const includeArchived = options?.includeArchived === true;
+    const includeMentions = options?.includeMentions !== false;
+    const includePrivate = options?.includePrivate === true;
+
+    const db = this.database.db;
+    const rawNodes = db
+      .prepare(`
+        SELECT
+          n.id,
+          n.rel_path,
+          n.title,
+          n.domain,
+          n.type,
+          n.project,
+          n.status,
+          n.visibility,
+          n.pinned,
+          n.summary,
+          n.tags_json,
+          n.updated,
+          COALESCE(a.access_count, 0) AS access_count,
+          CASE WHEN ne.note_id IS NOT NULL THEN 1 ELSE 0 END AS has_embedding
+        FROM notes n
+        LEFT JOIN access_stats a ON a.note_id = n.id
+        LEFT JOIN note_embeddings ne ON ne.note_id = n.id
+        WHERE n.status != 'draft'
+          AND n.rel_path NOT LIKE '00-Inbox/daily/%'
+          AND (? = 1 OR n.visibility != 'private')
+          AND (? = 1 OR n.status = 'active')
+        ORDER BY n.pinned DESC, COALESCE(a.access_count, 0) DESC, n.updated DESC
+      `)
+      .all(includePrivate ? 1 : 0, includeArchived ? 1 : 0) as unknown as {
+      id: string;
+      rel_path: string;
+      title: string;
+      domain: string;
+      type: string;
+      project: string | null;
+      status: string;
+      visibility: string;
+      pinned: number;
+      summary: string;
+      tags_json: string;
+      updated: string;
+      access_count: number;
+      has_embedding: number;
+    }[];
+
+    const visibleIds = new Set(rawNodes.map((r) => r.id));
+    const degreeMap = new Map<string, number>();
+    const explicitPairSet = new Set<string>();
+    const edges: {
+      srcId: string;
+      dstId: string;
+      relationType: string;
+      isTyped: boolean;
+      kind: 'explicit' | 'mention';
+      matchCount?: number;
+      validUntil?: string;
+    }[] = [];
+
+    const rawEdges = db
+      .prepare(`
+        SELECT src_id, dst_id, relation_type, is_typed, valid_until
+        FROM edges
+        WHERE dst_id IS NOT NULL
+      `)
+      .all() as unknown as {
+      src_id: string;
+      dst_id: string;
+      relation_type: string;
+      is_typed: number;
+      valid_until: string | null;
+    }[];
+
+    const seenExplicit = new Set<string>();
+    let explicitEdges = 0;
+    for (const e of rawEdges) {
+      if (e.src_id === e.dst_id) continue;
+      if (!visibleIds.has(e.src_id) || !visibleIds.has(e.dst_id)) continue;
+      const dedupKey = `${e.src_id}|${e.dst_id}|${e.relation_type}`;
+      if (seenExplicit.has(dedupKey)) continue;
+      seenExplicit.add(dedupKey);
+      explicitEdges++;
+      degreeMap.set(e.src_id, (degreeMap.get(e.src_id) ?? 0) + 1);
+      degreeMap.set(e.dst_id, (degreeMap.get(e.dst_id) ?? 0) + 1);
+      explicitPairSet.add(`${e.src_id}|${e.dst_id}`);
+      explicitPairSet.add(`${e.dst_id}|${e.src_id}`);
+      edges.push({
+        srcId: e.src_id,
+        dstId: e.dst_id,
+        relationType: e.relation_type || 'related',
+        isTyped: e.is_typed === 1,
+        kind: 'explicit',
+        ...(e.valid_until ? { validUntil: e.valid_until } : {}),
+      });
+    }
+
+    let mentionEdges = 0;
+    if (includeMentions) {
+      const rawMentions = db
+        .prepare(`SELECT src_id, dst_id, match_count FROM entity_mentions`)
+        .all() as unknown as {
+        src_id: string;
+        dst_id: string;
+        match_count: number;
+      }[];
+      for (const m of rawMentions) {
+        if (m.src_id === m.dst_id) continue;
+        if (!visibleIds.has(m.src_id) || !visibleIds.has(m.dst_id)) continue;
+        if (explicitPairSet.has(`${m.src_id}|${m.dst_id}`)) continue;
+        mentionEdges++;
+        edges.push({
+          srcId: m.src_id,
+          dstId: m.dst_id,
+          relationType: 'mentions',
+          isTyped: false,
+          kind: 'mention',
+          matchCount: m.match_count,
+        });
+      }
+    }
+
+    const domainCounts: Record<string, number> = {};
+    let orphanCount = 0;
+    const nodes = rawNodes.map((r) => {
+      const degree = degreeMap.get(r.id) ?? 0;
+      if (degree === 0) orphanCount++;
+      const dom = r.domain || 'other';
+      domainCounts[dom] = (domainCounts[dom] ?? 0) + 1;
+      let tags: string[] = [];
+      try {
+        const parsed = JSON.parse(r.tags_json);
+        if (Array.isArray(parsed)) tags = parsed.filter((t): t is string => typeof t === 'string');
+      } catch {
+        // ignore malformed tags
+      }
+      return {
+        id: r.id,
+        relPath: r.rel_path,
+        title: r.title,
+        domain: dom,
+        type: r.type,
+        ...(r.project ? { project: r.project } : {}),
+        status: r.status,
+        visibility: r.visibility,
+        pinned: r.pinned === 1,
+        summary: r.summary,
+        tags,
+        accessCount: r.access_count,
+        hasEmbedding: r.has_embedding === 1,
+        degree,
+        updated: r.updated,
+      };
+    });
+
+    nodes.sort((a, b) => b.degree - a.degree || b.accessCount - a.accessCount || a.title.localeCompare(b.title));
+
+    return {
+      nodes,
+      edges,
+      stats: {
+        totalNodes: nodes.length,
+        explicitEdges,
+        mentionEdges,
+        orphanCount,
+        domainCounts,
+      },
+    };
+  }
 }

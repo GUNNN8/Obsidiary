@@ -82,6 +82,7 @@ import { openBrowserUrl } from './http-server.js';
 
 export const CONTROL_PLANE_ACTIONS = [
   'get_dashboard_state',
+  'get_graph_snapshot',
   'run_doctor',
   'save_config',
   'test_dream_llm',
@@ -1248,7 +1249,7 @@ export async function handleControlPlaneAction(
     case 'open_web_ui': {
       const tab = asOptionalString(params.tab);
       const validTab =
-        tab === 'overview' || tab === 'models' || tab === 'recall' || tab === 'archive'
+        tab === 'overview' || tab === 'graph' || tab === 'models' || tab === 'recall' || tab === 'archive'
           ? tab
           : undefined;
       const lang = asOptionalString(params.lang);
@@ -1433,6 +1434,17 @@ export async function handleControlPlaneAction(
 
     case 'simulate_recall': {
       return simulateRecallAndPreInvocation(service, params);
+    }
+
+    case 'get_graph_snapshot': {
+      const includeArchived = asOptionalBoolean(params.includeArchived) ?? false;
+      const includeMentions = asOptionalBoolean(params.includeMentions) ?? true;
+      const includePrivate = asOptionalBoolean(params.includePrivate) ?? false;
+      return service.getGraphSnapshot({
+        includeArchived,
+        includeMentions,
+        includePrivate,
+      });
     }
 
     case 'list_archive': {

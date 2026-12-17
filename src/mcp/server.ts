@@ -1373,9 +1373,9 @@ export function createObsidiaryMcpServer(
         'Open the Obsidiary Control Plane UI (embedded MCP App in Antigravity and Claude Desktop, native left-sidebar panel in DSH Web, or local http://127.0.0.1:4319 Web UI in Claude Code and Codex) to inspect doctor health checks, manage Auto-Dream 2.1 and V2 Embedding models/API keys, simulate hybrid recall, manage connected clients/workspace vaults, and restore archived or snapshot notes.',
       inputSchema: {
         tab: z
-          .enum(['overview', 'models', 'recall', 'archive'])
+          .enum(['overview', 'graph', 'models', 'recall', 'archive'])
           .optional()
-          .describe('Optional initial console tab (overview, models, recall, or archive)'),
+          .describe('Optional initial console tab (overview, graph, models, recall, or archive)'),
         open_browser: z
           .boolean()
           .optional()
