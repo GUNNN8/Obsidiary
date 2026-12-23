@@ -341,6 +341,21 @@ export function createObsidiaryMcpServer(
     },
   );
 
+  const inferClientSourceAgent = (): string => {
+    try {
+      const name = server.server.getClientVersion()?.name?.trim().toLowerCase() ?? '';
+      if (!name) return 'mcp';
+      if (name.includes('dsh') || name.includes('deepseek')) return 'dsh';
+      if (name.includes('antigravity')) return 'antigravity';
+      if (name.includes('claude')) return 'claude-code';
+      if (name.includes('codex')) return 'codex';
+      if (name.includes('cursor')) return 'cursor';
+      return 'mcp';
+    } catch {
+      return 'mcp';
+    }
+  };
+
   const vaultScopeSchema = {
     vault: z
       .string()
@@ -730,7 +745,7 @@ export function createObsidiaryMcpServer(
           .enum(['upsert', 'create', 'append', 'overwrite'])
           .optional()
           .describe(
-            'upsert (default, safe-by-default): merges incrementally without clobbering evergreen notes when only structured fields or shorter content are supplied; use overwrite only when intentionally replacing full body; use append to always merge.',
+            'upsert (default, safe-by-default): merges incrementally without clobbering evergreen notes when only structured fields or shorter content are supplied; use memory_update(find_text, replace_text) when replacing changed facts inside the same note; use overwrite only when intentionally replacing full body; use append to always merge.',
           ),
         source_agent: z.string().optional().describe('Writing agent label, e.g. antigravity, dsh, claude-code, claude-desktop, codex'),
       },
@@ -777,7 +792,7 @@ export function createObsidiaryMcpServer(
           pinned: args.pinned,
           confidence: args.confidence,
           mode: args.mode,
-          sourceAgent: args.source_agent ?? 'mcp',
+          sourceAgent: args.source_agent ?? inferClientSourceAgent(),
         },
         { includePrivate: false },
       );
@@ -820,7 +835,16 @@ export function createObsidiaryMcpServer(
           .optional()
           .describe('Optional CAS optimistic lock hash from memory_read; refuses update if note changed concurrently'),
         tags: z.array(z.string()).optional(),
-        anchors: z.array(z.string()).optional(),
+        workspace_paths: z
+          .array(z.string())
+          .optional()
+          .describe('Replace workspace_paths routing roots; pass [] to clear stale paths'),
+        anchors: z
+          .array(z.string())
+          .optional()
+          .describe('Replace anchors list; pass [] to clear stale anchors'),
+        domain: z.enum(MEMORY_DOMAINS).optional().describe('Update memory domain'),
+        project: z.string().trim().min(1).optional().describe('Update non-empty project slug'),
         status: z.enum(MEMORY_STATUSES).optional(),
         visibility: z.enum(MEMORY_VISIBILITIES).optional(),
         pinned: z.boolean().optional(),
@@ -836,21 +860,23 @@ export function createObsidiaryMcpServer(
       const access = router.resolveAccess({
         vault: args.vault,
         cwd: args.cwd,
+        workspacePaths: args.workspace_paths,
         crossWorkspace: args.cross_workspace,
         operation: 'write',
         targetUris: [args.target],
       });
-      if (access.isGlobal) {
-        assertWriteBoundary({
-          targetVaultSlug: 'global',
-          title: args.title,
-          summary: args.summary,
-          content: [args.content, args.append_content, args.replace_text, args.section_content]
-            .filter(Boolean)
-            .join('\n'),
-          anchors: args.anchors,
-        });
-      }
+      assertWriteBoundary({
+        targetVaultSlug: access.vaultSlug,
+        title: args.title,
+        summary: args.summary,
+        content: [args.content, args.append_content, args.replace_text, args.section_content]
+          .filter(Boolean)
+          .join('\n'),
+        domain: args.domain,
+        project: args.project,
+        workspacePaths: args.workspace_paths,
+        anchors: args.anchors,
+      });
       const result = access.service.updateMemory(
         {
           target: args.target,
@@ -867,7 +893,10 @@ export function createObsidiaryMcpServer(
           context: args.context,
           expectedContentHash: args.expected_content_hash,
           tags: args.tags,
+          workspacePaths: args.workspace_paths,
           anchors: args.anchors,
+          domain: args.domain,
+          project: args.project,
           status: args.status,
           visibility: args.visibility,
           pinned: args.pinned,
@@ -875,7 +904,7 @@ export function createObsidiaryMcpServer(
           verified: args.verified,
           supersededBy: args.superseded_by,
           validUntil: args.valid_until,
-          sourceAgent: args.source_agent,
+          sourceAgent: args.source_agent ?? inferClientSourceAgent(),
         },
         { includePrivate: false },
       );

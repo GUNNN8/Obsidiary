@@ -260,9 +260,11 @@ export async function runDreamWorker(options?: {
     }
 
     const brief = l1Report.deltaBrief;
-    if (brief?.needsSemanticLlm) {
+    const llmActionableItems = (brief?.workItems ?? []).filter((w) => w.kind !== 'verify_stale');
+    if (brief?.needsSemanticLlm && llmActionableItems.length > 0) {
       if (resolvedTier.tier === 'tier1_openai_api') {
-        const actions = await runDreamL2WithOpenAiApi(service, brief, resolvedTier, l1Report);
+        const actionableBrief = { ...brief, workItems: llmActionableItems };
+        const actions = await runDreamL2WithOpenAiApi(service, actionableBrief, resolvedTier, l1Report);
         l2Actions.push(...actions);
         const appliedCount = actions.filter((a) => a.outcome === 'applied').length;
         const errorCount = actions.filter((a) => a.outcome === 'error').length;
@@ -291,9 +293,9 @@ export async function runDreamWorker(options?: {
           expiresAt: formatLocalIsoTimestamp(new Date(baseNow + PENDING_TTL_MS)),
           tier: 'tier2_host_subagent',
           preferredModel: resolvedTier.preferredHostModel,
-          workItemsCount: brief.workItems.length,
-          summaries: brief.workItems.slice(0, 5).map((w) => w.summary),
-          workItems: brief.workItems,
+          workItemsCount: llmActionableItems.length,
+          summaries: llmActionableItems.slice(0, 5).map((w) => w.summary),
+          workItems: llmActionableItems,
           trigger,
         });
         pendingWritten = true;

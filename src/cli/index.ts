@@ -1342,6 +1342,18 @@ export async function runCli(argv: string[]): Promise<void> {
           console.log(`- 断链: ${report.brokenLinks.length} 处`);
           console.log(`- 疑似重复对: ${report.duplicateCandidates.length} 对`);
           console.log(`- 陈旧未核验: ${report.staleNotes.length} 篇`);
+          if (report.brokenWorkspacePaths && report.brokenWorkspacePaths.length > 0) {
+            console.log(`- 失效工作区路径: ${report.brokenWorkspacePaths.length} 篇`);
+            for (const bw of report.brokenWorkspacePaths) {
+              console.log(`  • ${bw.title}: ${bw.missingPaths.join(', ')}`);
+            }
+          }
+          if (report.bloatedNotes && report.bloatedNotes.length > 0) {
+            console.log(`- 篇幅偏长提醒（只读）: ${report.bloatedNotes.length} 篇`);
+            for (const bl of report.bloatedNotes) {
+              console.log(`  • ${bl.title} (${bl.charCount} chars)`);
+            }
+          }
           console.log(`- 自然遗忘候选: ${report.forgetCandidates.length} 篇`);
           console.log(`- 相对日期漂移提示: ${report.relativeDateWarnings.length} 条`);
           if (report.deltaBrief) {

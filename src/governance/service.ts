@@ -168,6 +168,90 @@ function readUserConfigSnapshot(): string {
   }
 }
 
+function parseJsonStringArray(raw: string): string[] {
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.map(String).filter((s) => s.trim().length > 0) : [];
+  } catch {
+    return [];
+  }
+}
+
+function isUriAnchor(value: string): boolean {
+  return /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(value);
+}
+
+function stripAnchorSuffix(value: string): string {
+  const noHash = value.replace(/#.*$/, '').trim();
+  if (!noHash || /^[A-Za-z]:\d+$/.test(noHash)) return noHash;
+  return noHash.replace(/:\d+(?::\d+)?$/, '').trim();
+}
+
+function isWinAbsolutePath(value: string): boolean {
+  return /^[A-Za-z]:[\\/]/.test(value) || /^\\\\[^\\]/.test(value);
+}
+
+function isPosixAbsolutePath(value: string): boolean {
+  return /^\/(?!\/)/.test(value);
+}
+
+function isSamePlatformAbsolutePath(value: string): boolean {
+  return process.platform === 'win32' ? isWinAbsolutePath(value) : isPosixAbsolutePath(value);
+}
+
+function isForeignPlatformAbsolutePath(value: string): boolean {
+  return process.platform === 'win32' ? isPosixAbsolutePath(value) : isWinAbsolutePath(value);
+}
+
+function cleanUniquePaths(values: string[]): string[] {
+  return [...new Set(values.map((v) => v.trim()).filter((v) => v.length > 0))];
+}
+
+function inspectDiskAnchorsAndWorkspaces(params: {
+  anchors?: string[];
+  workspacePaths?: string[];
+  vaultWorkspacePath?: string;
+}): { missingAnchors: string[]; missingWorkspacePaths: string[] } {
+  const missingWorkspacePaths: string[] = [];
+  const missingAnchors: string[] = [];
+
+  const noteWsPaths = cleanUniquePaths(params.workspacePaths ?? []);
+  for (const wp of noteWsPaths) {
+    if (!isSamePlatformAbsolutePath(wp)) continue;
+    if (!fs.existsSync(wp)) {
+      missingWorkspacePaths.push(wp);
+    }
+  }
+
+  // Never fall back to process.cwd() or vaultPath to prevent false positives on global notes / virtual test paths
+  const candidateRoots = cleanUniquePaths([
+    ...noteWsPaths,
+    ...(params.vaultWorkspacePath ? [params.vaultWorkspacePath] : []),
+  ]);
+  const existingRoots = candidateRoots.filter(
+    (r) => isSamePlatformAbsolutePath(r) && fs.existsSync(r),
+  );
+
+  for (const rawAnchor of cleanUniquePaths(params.anchors ?? [])) {
+    if (isUriAnchor(rawAnchor)) continue;
+    const clean = stripAnchorSuffix(rawAnchor);
+    if (!clean || isForeignPlatformAbsolutePath(clean)) continue;
+    if (isSamePlatformAbsolutePath(clean)) {
+      if (!fs.existsSync(clean)) {
+        missingAnchors.push(rawAnchor);
+      }
+      continue;
+    }
+    if (existingRoots.length === 0) continue;
+    const existsInAnyRoot = existingRoots.some((root) => fs.existsSync(path.resolve(root, clean)));
+    if (!existsInAnyRoot) {
+      missingAnchors.push(rawAnchor);
+    }
+  }
+
+  return { missingAnchors, missingWorkspacePaths };
+}
+
 export class ObsidiaryService {
   config: ObsidiaryConfig;
   database: ObsidiaryDatabase;
@@ -1015,10 +1099,26 @@ export class ObsidiaryService {
       }[];
 
       const staleDays = computeStaleDays(parsed.meta.verified_at ?? parsed.meta.updated);
-      let verificationHint: string | undefined;
+      const hintParts: string[] = [];
       if ((parsed.meta.anchors && parsed.meta.anchors.length > 0 && staleDays >= 7) || staleDays >= 30) {
-        verificationHint = `此记忆距上次核验已 ${staleDays} 天；如涉及实时代码、配置或项目状态，请先核验现状再行动。`;
+        hintParts.push(`此记忆距上次核验已 ${staleDays} 天；如涉及实时代码、配置或项目状态，请先核验现状再行动。`);
       }
+      const diskProbe = inspectDiskAnchorsAndWorkspaces({
+        anchors: parsed.meta.anchors,
+        workspacePaths: parsed.meta.workspace_paths,
+        vaultWorkspacePath: this.config.workspacePath,
+      });
+      if (diskProbe.missingAnchors.length > 0) {
+        hintParts.push(
+          `检测到磁盘锚点缺失：[${diskProbe.missingAnchors.join(', ')}]；请核验后用 memory_update 修正或清空 anchors。`,
+        );
+      }
+      if (diskProbe.missingWorkspacePaths.length > 0) {
+        hintParts.push(
+          `检测到失效 workspace_paths：[${diskProbe.missingWorkspacePaths.join(', ')}]；请用 memory_update 修正或传 [] 清空。`,
+        );
+      }
+      const verificationHint = hintParts.length > 0 ? hintParts.join(' ') : undefined;
 
       accessedIds.push(row.id);
       found.push({
@@ -1277,11 +1377,14 @@ export class ObsidiaryService {
       }
 
       const nextContext = input.context?.trim() || parsedExisting.meta.context;
-      const nextSummary =
-        input.summary?.trim() ||
-        (shouldMergeIncrementally
-          ? mergeSummaryOnAppend(parsedExisting.meta.summary, composedSnippet, cleanTitle)
-          : deriveSummary(finalBody, cleanTitle));
+      const incomingSummary = input.summary?.trim();
+      const nextSummary = shouldMergeIncrementally
+        ? mergeSummaryOnAppend(
+            parsedExisting.meta.summary,
+            incomingSummary || composedSnippet,
+            cleanTitle,
+          )
+        : incomingSummary || deriveSummary(finalBody, cleanTitle);
       finalMeta = {
         ...parsedExisting.meta,
         title: cleanTitle,
@@ -1555,7 +1658,21 @@ export class ObsidiaryService {
     if (input.tags !== undefined) {
       nextMeta.tags = [...new Set(input.tags.map((t) => t.toLowerCase().replace(/^#/, '')))];
     }
-    if (input.anchors !== undefined) nextMeta.anchors = [...new Set(input.anchors)];
+    if (input.workspacePaths !== undefined) {
+      const cleanWorkspaces = cleanUniquePaths(input.workspacePaths);
+      if (cleanWorkspaces.length > 0) nextMeta.workspace_paths = cleanWorkspaces;
+      else delete nextMeta.workspace_paths;
+    }
+    if (input.anchors !== undefined) {
+      const cleanAnchors = cleanUniquePaths(input.anchors);
+      if (cleanAnchors.length > 0) nextMeta.anchors = cleanAnchors;
+      else delete nextMeta.anchors;
+    }
+    if (input.domain !== undefined) nextMeta.domain = input.domain;
+    if (input.project !== undefined) {
+      const cleanProject = input.project.trim();
+      if (cleanProject) nextMeta.project = cleanProject;
+    }
     if (input.visibility !== undefined) nextMeta.visibility = input.visibility;
     if (input.pinned !== undefined) nextMeta.pinned = input.pinned;
     if (input.confidence !== undefined) nextMeta.confidence = input.confidence;
@@ -2846,6 +2963,9 @@ export class ObsidiaryService {
         : new Map<string, Float32Array>();
 
       // O(K * log N) Orphan notes + FTS5-backed & semantic vector link suggestions
+      const aboutMeProfileNote = activePublic.find(
+        (c) => c.rel_path.toLowerCase() === '10-profile/about-me.md',
+      );
       const rawOrphans = activePublic
         .filter((n) => !connectedIds.has(n.id))
         .sort((a, b) => b.updated.localeCompare(a.updated));
@@ -2891,6 +3011,20 @@ export class ObsidiaryService {
               }
             }
           }
+        }
+        // Lightweight prior: isolated 10-Profile/* notes (except about-me itself) suggest linking back to about-me
+        if (
+          aboutMeProfileNote &&
+          aboutMeProfileNote.id !== n.id &&
+          n.rel_path.toLowerCase().startsWith('10-profile/') &&
+          n.rel_path.toLowerCase() !== '10-profile/about-me.md' &&
+          !suggMap.has(aboutMeProfileNote.id)
+        ) {
+          suggMap.set(aboutMeProfileNote.id, {
+            id: aboutMeProfileNote.id,
+            title: aboutMeProfileNote.title,
+            sim: 0.9,
+          });
         }
         const suggestions = [...suggMap.values()].sort((a, b) => b.sim - a.sim);
         orphanNotes.push({
@@ -3006,32 +3140,57 @@ export class ObsidiaryService {
       }
       duplicateCandidates.sort((a, b) => b.similarity - a.similarity);
 
-      // Stale notes (all activePublic, cheap timestamp check) & relative-date drift (dirtyNotes only in incremental mode!)
+      // Stale notes (all activePublic, cheap timestamp + disk anchor liveness check) & read-only bloated note advisory
       const staleNotes: DreamReport['staleNotes'] = [];
+      const brokenWorkspacePaths: NonNullable<DreamReport['brokenWorkspacePaths']> = [];
+      const bloatedNotes: NonNullable<DreamReport['bloatedNotes']> = [];
       for (const n of activePublic) {
-        const staleDays = computeStaleDays(n.verified_at ?? n.updated, nowMs);
-        if (staleDays < staleThreshold) continue;
-        let anchors: string[] = [];
-        try {
-          const parsed = JSON.parse(n.anchors_json);
-          if (Array.isArray(parsed)) anchors = parsed.map(String);
-        } catch {
-          anchors = [];
+        if (n.body.length > 3500) {
+          bloatedNotes.push({
+            id: n.id,
+            title: n.title,
+            relPath: n.rel_path,
+            charCount: n.body.length,
+          });
         }
+        const staleDays = computeStaleDays(n.verified_at ?? n.updated, nowMs);
+        const anchors = parseJsonStringArray(n.anchors_json);
+        const workspacePaths = parseJsonStringArray(n.workspace_paths_json);
+        const diskProbe = inspectDiskAnchorsAndWorkspaces({
+          anchors,
+          workspacePaths,
+          vaultWorkspacePath: this.config.workspacePath,
+        });
+        if (diskProbe.missingWorkspacePaths.length > 0) {
+          brokenWorkspacePaths.push({
+            id: n.id,
+            title: n.title,
+            relPath: n.rel_path,
+            missingPaths: diskProbe.missingWorkspacePaths,
+          });
+        }
+        if (staleDays < staleThreshold && diskProbe.missingAnchors.length === 0) continue;
         staleNotes.push({
           id: n.id,
           title: n.title,
           relPath: n.rel_path,
           staleDays,
           anchors,
+          ...(diskProbe.missingAnchors.length > 0
+            ? { missingAnchors: diskProbe.missingAnchors }
+            : {}),
         });
       }
       staleNotes.sort((a, b) => {
+        const aMiss = a.missingAnchors && a.missingAnchors.length > 0 ? 1 : 0;
+        const bMiss = b.missingAnchors && b.missingAnchors.length > 0 ? 1 : 0;
+        if (aMiss !== bMiss) return bMiss - aMiss;
         const aAnch = a.anchors.length > 0 ? 1 : 0;
         const bAnch = b.anchors.length > 0 ? 1 : 0;
         if (aAnch !== bAnch) return bAnch - aAnch;
         return b.staleDays - a.staleDays;
       });
+      bloatedNotes.sort((a, b) => b.charCount - a.charCount);
 
       const relativeDateWarnings: DreamReport['relativeDateWarnings'] = [];
       for (const n of dirtyNotes) {
@@ -3082,16 +3241,30 @@ export class ObsidiaryService {
           detail: `结合该笔记 created 时间改写「${rd.excerpt}」`,
         });
       }
-      const anchoredStale = staleNotes.filter((s) => s.anchors.length > 0);
+      const anchoredStale = staleNotes.filter(
+        (s) => s.anchors.length > 0 || (s.missingAnchors?.length ?? 0) > 0,
+      );
       for (const st of anchoredStale.slice(0, maxItems)) {
+        const missNote =
+          st.missingAnchors && st.missingAnchors.length > 0
+            ? `（缺失锚点：${st.missingAnchors.join(', ')}）`
+            : '';
         workItems.push({
           kind: 'verify_stale',
-          summary: `核验陈旧项目记忆：${st.title}（${st.staleDays} 天未核验）`,
+          summary: `核验陈旧项目记忆：${st.title}（${st.staleDays} 天未核验）${missNote}`,
           targets: [{ id: st.id, title: st.title, relPath: st.relPath, uri: this.toUri(st.relPath) }],
           detail: `检查关联锚点 ${st.anchors.join(', ')} 是否仍准确，确认后标记 verified=true 或 supersede`,
         });
       }
-      const linkableOrphans = orphanNotes.filter((o) => o.suggestedLinks.length > 0);
+      const dirtyIds = new Set(dirtyNotes.map((d) => d.id));
+      const linkableOrphans = orphanNotes.filter(
+        (o) =>
+          o.suggestedLinks.length > 0 &&
+          (effectiveScope !== 'incremental' ||
+            !lastDreamAt ||
+            dirtyIds.has(o.id) ||
+            o.suggestedLinks.some((s) => dirtyIds.has(s.id))),
+      );
       for (const orp of linkableOrphans.slice(0, maxItems)) {
         workItems.push({
           kind: 'link_orphan',
@@ -3136,8 +3309,10 @@ export class ObsidiaryService {
         }
       }
 
+      // Exclude verify_stale from needsSemanticLlm so background LLM/Tier-2 subagents (without repo shell access) never loop
+      const llmActionableItems = workItems.filter((w) => w.kind !== 'verify_stale');
       const deltaBrief: DreamDeltaBrief = {
-        needsSemanticLlm: workItems.length > 0,
+        needsSemanticLlm: llmActionableItems.length > 0,
         scope: effectiveScope,
         dirtyNotesScanned: dirtyNotes.length,
         workItems,
@@ -3198,6 +3373,10 @@ export class ObsidiaryService {
         brokenLinks: brokenLinks.slice(0, 30),
         duplicateCandidates: duplicateCandidates.slice(0, 15),
         staleNotes: staleNotes.slice(0, 20),
+        ...(brokenWorkspacePaths.length > 0
+          ? { brokenWorkspacePaths: brokenWorkspacePaths.slice(0, 20) }
+          : {}),
+        ...(bloatedNotes.length > 0 ? { bloatedNotes: bloatedNotes.slice(0, 10) } : {}),
         relativeDateWarnings: relativeDateWarnings.slice(0, 20),
         forgetCandidates: forgetCandidates.slice(0, 30),
         forgettingApplied,

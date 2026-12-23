@@ -3,6 +3,7 @@ import test from 'node:test';
 import { sanitizeNoteFilename } from '../src/config.js';
 import {
   canonicalizeMarkdownWikilinks,
+  deriveSummary,
   extractInlineTags,
   formatWikilink,
   mergeSummaryOnAppend,
@@ -440,4 +441,36 @@ test('Batch 3 (#2, #3, P3): empty frontmatter, string false pinned, numeric titl
   );
   assert.equal(serializedCleared.includes('## 关联知识'), false);
   assert.equal(serializedCleared.includes('Old Link'), false);
+});
+
+test('P0 summary hygiene: 115-char budget, wikilink/tag cleaning in deriveSummary, and reverse containment in mergeSummaryOnAppend', () => {
+  // 1. deriveSummary cleans wikilinks & inline tags and enforces default 115-char clean boundary
+  const noisyBody = `# Title\n\n- [architecture] 基于 [[30-Projects/obsidiary/index|Obsidiary]] 架构实现本地索引与双时态图谱，支持跨 Agent 共享记忆、零编译依赖运行、自动热索引刷新以及多库隔离策略，并确保摘要始终保持简短清晰 #obsidiary #sqlite\n`;
+  const derived = deriveSummary(noisyBody, 'Fallback');
+  assert.ok(derived.length <= 115, `Expected derived summary <= 115 chars, got ${derived.length}: ${derived}`);
+  assert.equal(derived.includes('[['), false);
+  assert.equal(derived.includes('#obsidiary'), false);
+  assert.ok(derived.includes('Obsidiary'));
+
+  // 2. mergeSummaryOnAppend defaults to 115 chars
+  const merged = mergeSummaryOnAppend(
+    '通用全渠道自动寻客技能包核心架构与四大采集模式',
+    '新增十大内置渠道攻略、四类场景分流、七类质检提示以及自定义渠道插槽支持并完整通过隐私脱敏门禁校验',
+    'Fallback',
+  );
+  assert.ok(merged.length <= 115, `Expected merged summary <= 115 chars, got ${merged.length}: ${merged}`);
+
+  // 3. Reverse containment: evolved summary containing the existing primary clause adopts new summary cleanly without duplicating prefix
+  const baseLong = 'LeadCrm 战略重构与阶段打通路线（2026-12-15）';
+  const evolved = 'LeadCrm 战略重构与阶段打通路线（2026-12-15）；新增 Ego Lite 真机门禁修复';
+  const adopted = mergeSummaryOnAppend(baseLong, evolved, 'Fallback');
+  assert.equal(adopted, evolved);
+  assert.equal(adopted.split('LeadCrm 战略重构').length - 1, 1, 'Must not duplicate existing primary prefix');
+
+  // 4. Local snippet that does NOT contain existing summary is merged after existing summary
+  const base = 'LeadCrm 极简三页式 AI 获客工作台终版蓝图';
+  const localHook = 'Windows 下 Ego Lite 登录门禁修复锚点';
+  const protectedMerge = mergeSummaryOnAppend(base, localHook, 'Fallback');
+  assert.ok(protectedMerge.startsWith(base), `Expected existing primary summary preserved, got: ${protectedMerge}`);
+  assert.ok(protectedMerge.includes(localHook));
 });

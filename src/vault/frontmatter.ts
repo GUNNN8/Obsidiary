@@ -296,14 +296,16 @@ function extractFirstHeading(body: string): string | undefined {
   return undefined;
 }
 
-export function deriveSummary(body: string, fallbackTitle: string): string {
+export function deriveSummary(body: string, fallbackTitle: string, maxLen = 115): string {
   const lines = stripCodeBlocks(body)
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter((l) => l.length > 0 && !l.startsWith('#') && !l.startsWith('---'));
-  const first = lines[0]?.replace(/^[-*]\s+(?:\[[^\]]+\]\s+)?/, '').replace(/\s+/g, ' ').trim();
-  if (!first) return fallbackTitle;
-  return first.length > 140 ? `${first.slice(0, 137)}...` : first;
+  const firstRaw = lines[0];
+  if (!firstRaw) return fallbackTitle;
+  const cleaned = cleanSummaryHookText(firstRaw);
+  if (!cleaned) return fallbackTitle;
+  return truncateSummaryCleanly(cleaned, maxLen);
 }
 
 function cleanSummaryHookText(raw: string): string {
@@ -336,7 +338,7 @@ function stripTrailingEllipsisAndDangling(text: string): string {
     .trimEnd();
 }
 
-function truncateSummaryCleanly(text: string, maxLen: number): string {
+export function truncateSummaryCleanly(text: string, maxLen: number): string {
   const clean = text.replace(/\s+/g, ' ').trim();
   if (clean.length <= maxLen) return clean;
   const budget = Math.max(8, maxLen - 3);
@@ -365,7 +367,7 @@ export function mergeSummaryOnAppend(
   existingSummary: string | undefined,
   appendedSnippet: string,
   fallbackTitle: string,
-  maxLen = 140,
+  maxLen = 115,
 ): string {
   const base = (existingSummary ?? '').replace(/\s+/g, ' ').trim();
   const hooks = extractAppendHooks(appendedSnippet);
@@ -373,6 +375,23 @@ export function mergeSummaryOnAppend(
     const first = hooks[0];
     if (!first) return fallbackTitle;
     return truncateSummaryCleanly(first, maxLen);
+  }
+
+  // Reverse containment check BEFORE forward prefix dedup: if an incoming summary already
+  // carries the existing summary (or its >=10-char primary clause), adopt it as an evolved
+  // summary instead of duplicating the prefix or silently discarding the suffix.
+  const cleanBase = stripTrailingEllipsisAndDangling(base);
+  const cleanBaseLower = cleanBase.toLowerCase();
+  const primaryClauseLower = (cleanBase.split(/[；;。]/)[0] ?? '').trim().toLowerCase();
+  const evolvedHook = hooks.find((candidate) => {
+    const candidateLower = candidate.toLowerCase();
+    return (
+      (cleanBaseLower.length >= 6 && candidateLower.includes(cleanBaseLower)) ||
+      (primaryClauseLower.length >= 10 && candidateLower.includes(primaryClauseLower))
+    );
+  });
+  if (evolvedHook) {
+    return truncateSummaryCleanly(evolvedHook, maxLen);
   }
 
   const baseLower = base.toLowerCase();

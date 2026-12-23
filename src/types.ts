@@ -304,7 +304,10 @@ export interface UpdateMemoryInput {
   consolidationCount?: number;
   expectedContentHash?: string; // CAS optimistic lock: refuse write if note changed concurrently
   tags?: string[];
+  workspacePaths?: string[];
   anchors?: string[];
+  domain?: MemoryDomain;
+  project?: string;
   status?: MemoryStatus;
   visibility?: MemoryVisibility;
   pinned?: boolean;
@@ -573,7 +576,26 @@ export interface DreamReport {
     noteB: { id: string; title: string; relPath: string };
     similarity: number;
   }[];
-  staleNotes: { id: string; title: string; relPath: string; staleDays: number; anchors: string[] }[];
+  staleNotes: {
+    id: string;
+    title: string;
+    relPath: string;
+    staleDays: number;
+    anchors: string[];
+    missingAnchors?: string[];
+  }[];
+  brokenWorkspacePaths?: {
+    id: string;
+    title: string;
+    relPath: string;
+    missingPaths: string[];
+  }[];
+  bloatedNotes?: {
+    id: string;
+    title: string;
+    relPath: string;
+    charCount: number;
+  }[];
   relativeDateWarnings: {
     id: string;
     title: string;

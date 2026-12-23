@@ -505,6 +505,26 @@ export function evaluateDreamGate(
     }
   }
 
+  const totalEvergreenRow = database.db
+    .prepare(
+      `SELECT COUNT(*) AS cnt FROM notes WHERE status = 'active' AND ${visibilityClause} AND LOWER(rel_path) NOT LIKE '90-archive/%' AND LOWER(rel_path) NOT LIKE '00-inbox/%' AND LOWER(rel_path) != 'welcome.md'`,
+    )
+    .get() as { cnt: number } | undefined;
+  const totalActiveEvergreenNotes = totalEvergreenRow?.cnt ?? 0;
+
+  let effectiveMinChanged = minChangedNotes;
+  if (
+    minChangedNotes <= DEFAULT_MIN_CHANGED_NOTES &&
+    totalActiveEvergreenNotes >= 1 &&
+    totalActiveEvergreenNotes < minChangedNotes
+  ) {
+    effectiveMinChanged = !lastDreamAt
+      ? 1
+      : totalActiveEvergreenNotes <= 3
+        ? 1
+        : 2;
+  }
+
   let changedNotesSinceLastDream = 0;
   if (lastDreamAt) {
     const changedRow = database.db
@@ -522,7 +542,7 @@ export function evaluateDreamGate(
     changedNotesSinceLastDream = activeRow?.cnt ?? 0;
   }
 
-  if (changedNotesSinceLastDream < minChangedNotes && pendingDailyCount < minPendingDaily) {
+  if (changedNotesSinceLastDream < effectiveMinChanged && pendingDailyCount < minPendingDaily) {
     if (options?.recordScanThrottle !== false) {
       try {
         setMetaValue(database, 'last_dream_scan_at', formatLocalIsoTimestamp(new Date(nowMs)));
@@ -533,12 +553,12 @@ export function evaluateDreamGate(
     return {
       eligible: false,
       blockedBy: 'signal_gate',
-      reason: `增量信号不足（变更笔记 ${changedNotesSinceLastDream}/${minChangedNotes}，待整理流水 ${pendingDailyCount}/${minPendingDaily}）`,
+      reason: `增量信号不足（变更笔记 ${changedNotesSinceLastDream}/${effectiveMinChanged}，待整理流水 ${pendingDailyCount}/${minPendingDaily}）`,
       ...(lastDreamAt ? { lastDreamAt, hoursSinceLastDream } : {}),
       minHours,
       scanThrottleMinutes,
       changedNotesSinceLastDream,
-      minChangedNotes,
+      minChangedNotes: effectiveMinChanged,
       pendingDailyCount,
       minPendingDaily,
     };
@@ -558,7 +578,7 @@ export function evaluateDreamGate(
         minHours,
         scanThrottleMinutes,
         changedNotesSinceLastDream,
-        minChangedNotes,
+        minChangedNotes: effectiveMinChanged,
         pendingDailyCount,
         minPendingDaily,
         ...(lockState.holderPid !== undefined ? { lockHolderPid: lockState.holderPid } : {}),
@@ -576,7 +596,7 @@ export function evaluateDreamGate(
         minHours,
         scanThrottleMinutes,
         changedNotesSinceLastDream,
-        minChangedNotes,
+        minChangedNotes: effectiveMinChanged,
         pendingDailyCount,
         minPendingDaily,
         ...(spawnLockState.holderPid !== undefined ? { lockHolderPid: spawnLockState.holderPid } : {}),
@@ -592,7 +612,7 @@ export function evaluateDreamGate(
     minHours,
     scanThrottleMinutes,
     changedNotesSinceLastDream,
-    minChangedNotes,
+    minChangedNotes: effectiveMinChanged,
     pendingDailyCount,
     minPendingDaily,
     ...(staleLockReclaimed ? { staleLockReclaimed: true } : {}),

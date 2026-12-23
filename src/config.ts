@@ -63,6 +63,8 @@ export interface ObsidiaryConfig {
   vaultPath: string;
   /** Set only for workspace-scoped isolated vaults (Stage 23). Undefined for the global shared vault. */
   workspaceVaultSlug?: string;
+  /** Bound project workspace root directory for workspace-scoped vaults (used as fallback anchor root). */
+  workspacePath?: string;
   indexPath: string;
   lockPath: string;
   tmpDir: string;
@@ -777,6 +779,7 @@ export function resolveWorkspaceVaultConfig(
       historyPath: wsHistoryPath,
     },
     workspaceVaultSlug: binding.slug,
+    workspacePath: binding.workspacePath,
     syncDshAgentsMd: false,
     embedding,
     dream,

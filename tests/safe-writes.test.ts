@@ -9,6 +9,7 @@ import {
   disconnectTarget,
   type ConnectEnvironment,
 } from '../src/adapters/connect.js';
+import { buildAntigravityRulesMd } from '../src/adapters/templates.js';
 import { resolveConfig } from '../src/config.js';
 import { ObsidiaryService } from '../src/governance/service.js';
 import { MemoryShrinkGuardError } from '../src/types.js';
@@ -304,6 +305,267 @@ test('Batch 2 H16 + #9-25 + H22: stale dead-PID lock reclaim, token-verified unl
   } finally {
     if (prevCfgEnv === undefined) delete process.env.OBSIDIARY_CONFIG_PATH;
     else process.env.OBSIDIARY_CONFIG_PATH = prevCfgEnv;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('P0 incremental upsert protects existing primary summary against local summary clobber while allowing evolved summaries and explicit updates', () => {
+  const tmp = withTempDir('obsidiary-p0-summary-guard-');
+  const prevCfgEnv = process.env.OBSIDIARY_CONFIG_PATH;
+  try {
+    process.env.OBSIDIARY_CONFIG_PATH = path.join(tmp, 'config.json');
+    const vaultPath = path.join(tmp, 'vault');
+    const cfg = resolveConfig({ vaultPath, syncDshAgentsMd: false });
+    const svc = new ObsidiaryService(cfg, undefined, { asyncGit: false, asyncEmbeddings: false });
+    try {
+      svc.initVault();
+
+      svc.saveMemory({
+        title: '核心工作台路线图',
+        type: 'project',
+        domain: 'project',
+        project: 'demo-proj',
+        summary: '极简三页式 AI 获客工作台核心蓝图与分阶段路线',
+        content:
+          '这是一个长期演进的项目路线图，记录完整的三页式工作台设计、核心模块拆解、阶段验收标准与隐私隔离约定。'.repeat(
+            4,
+          ),
+        sourceAgent: 'antigravity',
+      });
+
+      // 1. Incremental upsert passing a short local summary must NOT clobber the primary summary
+      const incRes = svc.saveMemory({
+        title: '核心工作台路线图',
+        type: 'project',
+        domain: 'project',
+        project: 'demo-proj',
+        mode: 'upsert',
+        summary: 'Windows 下 Ego Lite 登录门禁修复锚点',
+        observations: [{ category: 'pitfall', text: 'shell: false 防止 cmd.exe 拆分脚本参数' }],
+        sourceAgent: 'antigravity',
+      });
+      assert.equal(incRes.action, 'appended');
+      const afterLocal = svc.readNotes([incRes.id]).found[0]!;
+      assert.ok(afterLocal.meta.summary.includes('极简三页式 AI 获客工作台核心蓝图'));
+      assert.ok(afterLocal.meta.summary.includes('Ego Lite'));
+
+      // 2. Incremental upsert passing an evolved summary containing the primary clause adopts it cleanly without prefix duplication
+      const evolvedSummary = '极简三页式 AI 获客工作台核心蓝图与分阶段路线；已完成 P1 落地与真机验证';
+      svc.saveMemory({
+        title: '核心工作台路线图',
+        type: 'project',
+        domain: 'project',
+        project: 'demo-proj',
+        mode: 'upsert',
+        summary: evolvedSummary,
+        observations: [{ category: 'decision', text: '已完成阶段 1A+1B 核心功能验收' }],
+        sourceAgent: 'antigravity',
+      });
+      const afterEvolved = svc.readNotes([incRes.id]).found[0]!;
+      assert.equal(afterEvolved.meta.summary, evolvedSummary);
+
+      // 3. Explicit memory_update({ summary }) replaces the summary directly
+      svc.updateMemory({
+        target: incRes.id,
+        summary: '人工精修后的极简总摘要',
+        sourceAgent: 'antigravity',
+      });
+      const afterExplicit = svc.readNotes([incRes.id]).found[0]!;
+      assert.equal(afterExplicit.meta.summary, '人工精修后的极简总摘要');
+    } finally {
+      svc.close();
+    }
+  } finally {
+    if (prevCfgEnv === undefined) delete process.env.OBSIDIARY_CONFIG_PATH;
+    else process.env.OBSIDIARY_CONFIG_PATH = prevCfgEnv;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('P0 write lifecycle closure: append vs in-place replace vs archive-supersede, Shrink Guard + snapshot restore, bloatedNotes read-only Dream, and protocol rules', async () => {
+  const tmp = withTempDir('obsidiary-p0-lifecycle-');
+  const prevCfgEnv = process.env.OBSIDIARY_CONFIG_PATH;
+  const prevHistEnv = process.env.OBSIDIARY_HISTORY_PATH;
+  const prevDisableDream = process.env.OBSIDIARY_DISABLE_BACKGROUND_DREAM;
+  try {
+    process.env.OBSIDIARY_CONFIG_PATH = path.join(tmp, 'config.json');
+    process.env.OBSIDIARY_HISTORY_PATH = path.join(tmp, 'history.sqlite');
+    process.env.OBSIDIARY_DISABLE_BACKGROUND_DREAM = '1';
+    const vaultPath = path.join(tmp, 'vault');
+    const cfg = resolveConfig({ vaultPath, gitAutoSnapshot: false, syncDshAgentsMd: false });
+    const svc = new ObsidiaryService(cfg, undefined, { asyncGit: false, asyncEmbeddings: false });
+    try {
+      svc.initVault();
+
+      // Scenario 1: Adding a new dimension appends cleanly without clobbering existing lines or main summary
+      const baseSummary = '主力电脑硬件配置与当前项目状态总览';
+      const initialBody = [
+        '# 主力电脑与仓库环境',
+        '',
+        '## Observations',
+        '- [hardware] CPU: SampleCPU-X1（16 核 24 线程，8P+8E），内存 32 GB DDR5-5600（2×16 GB），显卡 SampleGPU-8G 8 GB VRAM',
+        '- [storage] 硬盘为 SampleNVMe-1TB PCIe 4.0 + SampleSSD-500GB PCIe 3.0，系统盘与模型盘分离存放以保证稳定运行空间',
+        '- [repo] 当前仓库状态：私有仓库',
+        '- [network] 本地代理采用分流规则，单文件小于 2 GB 可直走代理，超大模型权重优先国内镜像直连或迅雷下载以节约流量',
+        '- [env] 长期项目统一使用 Node 24 与内置 sqlite 引擎，尽量保持轻量、本地优先、零重型外部依赖的工程方案',
+      ].join('\n');
+      const created = svc.saveMemory({
+        title: '主力电脑与仓库环境',
+        type: 'project',
+        domain: 'project',
+        project: 'env-demo',
+        summary: baseSummary,
+        content: initialBody,
+        sourceAgent: 'antigravity',
+      });
+
+      const appendRes = svc.saveMemory({
+        title: '主力电脑与仓库环境',
+        type: 'project',
+        domain: 'project',
+        project: 'env-demo',
+        mode: 'upsert',
+        summary: '顺手记录的一条局部小细节',
+        observations: [{ category: 'hardware', text: '新增 4K 高刷外接显示器' }],
+        sourceAgent: 'antigravity',
+      });
+      assert.equal(appendRes.action, 'appended');
+      const afterAppend = svc.readNotes([created.id]).found[0]!;
+      assert.ok(afterAppend.body.includes('SampleCPU-X1'));
+      assert.ok(afterAppend.body.includes('新增 4K 高刷外接显示器'));
+      assert.ok(afterAppend.body.includes('当前仓库状态：私有仓库'));
+      assert.ok(afterAppend.meta.summary.includes(baseSummary), `Main summary must survive append, got: ${afterAppend.meta.summary}`);
+
+      // Scenario 2: Changed fact replaces ONLY that line in-place without stacking contradictions
+      svc.updateMemory({
+        target: created.id,
+        findText: '当前仓库状态：私有仓库',
+        replaceText: '当前仓库状态：已公开开源 MIT v0.2.0',
+        sourceAgent: 'antigravity',
+      });
+      const afterReplace = svc.readNotes([created.id]).found[0]!;
+      assert.equal(afterReplace.body.includes('当前仓库状态：私有仓库'), false);
+      assert.ok(afterReplace.body.includes('当前仓库状态：已公开开源 MIT v0.2.0'));
+      assert.ok(afterReplace.body.includes('SampleCPU-X1'));
+      assert.ok(afterReplace.body.includes('新增 4K 高刷外接显示器'));
+
+      // Scenario 3: Shrink Guard blocks >50% accidental wipe, and SQLite snapshot restores the pre-replace line
+      assert.throws(
+        () =>
+          svc.updateMemory({
+            target: created.id,
+            content: '# 主力电脑与仓库环境\n\n误覆盖成一句话。',
+          }),
+        (err: unknown) => err instanceof MemoryShrinkGuardError,
+      );
+      const afterBlocked = svc.readNotes([created.id]).found[0]!;
+      assert.ok(afterBlocked.body.includes('当前仓库状态：已公开开源 MIT v0.2.0'));
+
+      const revs = svc.listHistoryRevisions({ relPath: afterReplace.relPath });
+      const updateRev = revs.revisions.find((r) => r.action === 'update');
+      assert.ok(updateRev, 'Expected history revision for in-place update');
+      assert.equal(updateRev.hasBefore, true);
+
+      svc.restoreHistoryRevision(updateRev.id, 'before');
+      svc.ensureSynced(true);
+      const afterRestore = svc.readNotes([created.id]).found[0]!;
+      assert.ok(afterRestore.body.includes('当前仓库状态：私有仓库'), 'Restored snapshot must bring back prior line');
+      assert.equal(afterRestore.body.includes('已公开开源 MIT v0.2.0'), false);
+
+      // Scenario 4: Obsolete plan is archived via superseded_by (hidden from default recall, visible via historical asOf)
+      const oldPlan = svc.saveMemory({
+        title: '旧方案：OldLocalSvc 本地服务',
+        type: 'project',
+        domain: 'project',
+        project: 'local-ai',
+        validFrom: '2026-01-01T00:00:00+08:00',
+        content: '早期本地部署方案，唯一标记 OLD-LOCAL-SVC-991。',
+        sourceAgent: 'antigravity',
+      });
+      const newPlan = svc.saveMemory({
+        title: '新方案：NewLocalSvc 本地工作站',
+        type: 'project',
+        domain: 'project',
+        project: 'local-ai',
+        content: '当前主力本地部署方案，已全面替代旧服务。',
+        sourceAgent: 'antigravity',
+      });
+      svc.updateMemory({
+        target: oldPlan.id,
+        supersededBy: newPlan.id,
+        validUntil: '2026-06-01T00:00:00+08:00',
+        sourceAgent: 'antigravity',
+      });
+      const archivedOld = svc.readNotes([oldPlan.id]).found[0]!;
+      assert.equal(archivedOld.meta.status, 'superseded');
+      assert.ok(archivedOld.relPath.toLowerCase().startsWith('90-archive/'));
+
+      const defaultRecall = await svc.recall({ query: 'OLD-LOCAL-SVC-991' });
+      assert.equal(defaultRecall.hits.length, 0, 'Superseded plan must stay hidden from default recall');
+      const historicalRecall = await svc.recall({
+        query: 'OLD-LOCAL-SVC-991',
+        asOf: '2026-03-01T00:00:00+08:00',
+      });
+      assert.ok(
+        historicalRecall.hits.some((h) => h.id === oldPlan.id),
+        'Superseded plan must remain discoverable via historical asOf query',
+      );
+
+      // Protocol regression checks on generated rules & MEMORY.md
+      const rulesMd = buildAntigravityRulesMd(vaultPath);
+      assert.ok(rulesMd.includes('find_text') && rulesMd.includes('replace_text'));
+      assert.ok(rulesMd.includes('版本号滚动'));
+      const memoryMd = fs.readFileSync(path.join(vaultPath, 'MEMORY.md'), 'utf8');
+      assert.ok(memoryMd.includes('find_text, replace_text'));
+      assert.ok(memoryMd.includes('版本号流水'));
+    } finally {
+      svc.close();
+    }
+
+    // Scenario 5: Clean vault verifies Dream only reports bloatedNotes (>3500 chars) read-only without rewriting prose
+    const cleanVaultPath = path.join(tmp, 'clean-vault');
+    const cleanHistPath = path.join(tmp, 'clean-history.sqlite');
+    const cleanCfg = resolveConfig({
+      vaultPath: cleanVaultPath,
+      historyPath: cleanHistPath,
+      gitAutoSnapshot: false,
+      syncDshAgentsMd: false,
+    });
+    const cleanSvc = new ObsidiaryService(cleanCfg, undefined, { asyncGit: false, asyncEmbeddings: false });
+    try {
+      const longNote = cleanSvc.saveMemory({
+        title: 'Long Evergreen Manual',
+        type: 'reference',
+        domain: 'tech',
+        content: 'Detailed durable architecture paragraph kept verbatim for safety verification. '.repeat(60),
+        sourceAgent: 'antigravity',
+      });
+      const partner = cleanSvc.saveMemory({
+        title: 'Reference Hub',
+        type: 'entity',
+        domain: 'entity',
+        content: 'Hub entity note.',
+        sourceAgent: 'antigravity',
+      });
+      cleanSvc.linkMemories({ from: longNote.id, to: partner.id, relationType: 'related' });
+      const diskPath = path.join(cleanVaultPath, longNote.relPath);
+      const rawBefore = fs.readFileSync(diskPath, 'utf8');
+
+      const report = cleanSvc.dream({ applySafe: true, scope: 'full' });
+      assert.ok(report.bloatedNotes?.some((b) => b.id === longNote.id && b.charCount > 3500));
+      assert.equal(report.deltaBrief?.needsSemanticLlm, false);
+      const rawAfter = fs.readFileSync(diskPath, 'utf8');
+      assert.equal(rawAfter, rawBefore, 'Dream must never rewrite bloated evergreen note prose on disk');
+    } finally {
+      cleanSvc.close();
+    }
+  } finally {
+    if (prevCfgEnv === undefined) delete process.env.OBSIDIARY_CONFIG_PATH;
+    else process.env.OBSIDIARY_CONFIG_PATH = prevCfgEnv;
+    if (prevHistEnv === undefined) delete process.env.OBSIDIARY_HISTORY_PATH;
+    else process.env.OBSIDIARY_HISTORY_PATH = prevHistEnv;
+    if (prevDisableDream === undefined) delete process.env.OBSIDIARY_DISABLE_BACKGROUND_DREAM;
+    else process.env.OBSIDIARY_DISABLE_BACKGROUND_DREAM = prevDisableDream;
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

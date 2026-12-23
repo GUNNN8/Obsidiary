@@ -215,10 +215,10 @@ export function buildAntigravityRulesMd(vaultPath: string): string {
   1. 个人身份背景、主力电脑硬件与本地环境（CPU/GPU/内存/磁盘/主力工具路径）；
   2. 稳定的沟通/工作/技术偏好与明确纠偏反馈（\`type: "feedback"\` 写清 \`why\` 与 \`how_to_apply\`）；
   3. 跨会话复用的架构决策、长期项目约定（项目记忆请附带 \`project\` 短英文标识与 \`workspace_paths\` 启用目录路由）、学习/生活重要近况；
-  若热索引尚未覆盖，**直接顺手 1 步调用 \`memory_save\`** 静默写入活跃记忆（默认 \`upsert\` 自动安全增量合并、绝不覆写老内容，且有 \`history.sqlite\` 随时回滚）；若本次属于架构迁移或旧方案正式下线，同步对旧篇调用 \`memory_update({ target, superseded_by })\` 归档，避免新旧检索打架：
+  若热索引尚未覆盖，**直接顺手 1 步调用 \`memory_save\`** 静默写入活跃记忆（默认 \`upsert\` 自动安全增量合并、绝不覆写老内容，且有 \`history.sqlite\` 随时回滚）；**同篇内旧事实变更**（状态切换/路径迁移/版本覆盖）改用 \`memory_update({ target, find_text, replace_text })\` 就地替换，勿往后追加造成新旧打架；若本次属于架构迁移或旧方案正式下线，同步对旧篇调用 \`memory_update({ target, superseded_by })\` 归档：
   - **不要**为此去读 \`SKILL.md\`、读 \`principles.md\` 或逛 \`memory_graph\`；
   - **不要**在 \`memory_save\` 返回成功后再次 \`read_file\` 复查文件，也不要大段刷屏播报“已保存记忆”；
-  - **坚决不存**：一次性临时报错/调试流水、当前任务进度、读代码/跑 \`git log\` 直接可得的仓库事实、密钥/凭据与纯知识问答。
+  - **坚决不存**：一次性临时报错/调试流水、当前任务进度、版本号滚动记录、单次测试通过数、无关顺手修插件、读代码/跑 \`git log\` 直接可得的仓库事实、密钥/凭据与纯知识问答。
 - **1 步直删**：用户明确要求“忘掉/删除”某条记忆且热索引/预召回已有标题或路径时，**直接 1 步调用 \`memory_delete\`**，严禁用终端命令手动删文件。
 - **深度路径（仅复杂任务）**：涉及跨项目架构决策、深度历史排查时，再按 \`memory_recall\` → 精选 1~3 篇 \`memory_read\`；仅当用户明确要求“整理记忆库 / dream / 检查图谱”时才读取 \`obsidiary\` 技能。
 
@@ -228,7 +228,7 @@ export function buildAntigravityRulesMd(vaultPath: string): string {
 - \`memory_recall\`: \`{ query, cwd?, vault?, cross_workspace?, domain?, depth?(0-2), limit?(1-20), as_of? }\`
 - \`memory_read\`: \`{ targets: string[], vault?, cwd?, cross_workspace? }\`（支持 ID / 路径 / 标题 / \`memory://\` 与 \`memory://@<slug>/...\` URI）
 - \`memory_delete\`: \`{ target, vault?, cwd?, cross_workspace?, mode?("permanent"|"archive"), reason?, source_agent: "antigravity" }\`
-- \`memory_update\`: \`{ target, vault?, cwd?, cross_workspace?, content?, append_content?, find_text?, replace_text?, summary?, context?, expected_content_hash?, status?, superseded_by?, valid_until?, verified?, source_agent: "antigravity" }\`
+- \`memory_update\`: \`{ target, vault?, cwd?, cross_workspace?, content?, append_content?, find_text?, replace_text?, summary?, context?, workspace_paths?, anchors?, domain?, project?, expected_content_hash?, status?, superseded_by?, valid_until?, verified?, source_agent: "antigravity" }\`（\`workspace_paths\` / \`anchors\` 传 \`[]\` 可清空失效项）
 - \`memory_merge\`: \`{ winner, loser, vault?, cwd?, cross_workspace?, add_observations?, summary?, expected_winner_hash?, expected_loser_hash?, source_agent: "antigravity" }\`（纯同义重复真去重，不污染 \`90-Archive/\`）
 - \`memory_vault_create\`: \`{ workspace_path, slug?, vault_path?, engine_mode?("inherit"|"host-tier2"|"local-only"), dream_mode?("inherit"|"host-tier2"|"local-only"), embedding_mode?("inherit"|"local-only"|"off"), strict_lock? }\`（仅用户明确表达为当前/某工作区建独立库意图时调用）
 - \`memory_vault_list\`: \`{}\`（仅用户主动询问或点名查阅其他工作区库时调用，严禁无关会话探测）

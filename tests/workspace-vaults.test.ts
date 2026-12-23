@@ -1563,3 +1563,110 @@ test('Batch 2 Security (H7, H14, H21): workspace DB isolation from global env ov
     }
   });
 });
+
+test('P0 workspace vault small-library Dream gate (3 & 4 notes) and memory_update metadata repair + bidirectional boundary guards', async () => {
+  await withIsolatedConfig(async ({ dir, globalVaultPath }) => {
+    const wsDir = path.join(dir, 'ws-small-dream');
+    fs.mkdirSync(wsDir, { recursive: true });
+    fs.writeFileSync(path.join(wsDir, 'HANDOFF.md'), '# Handoff\n', 'utf8');
+    const created = createWorkspaceVault({ workspacePath: wsDir, slug: 'small-ws' });
+    const wsCfg = resolveWorkspaceVaultConfig(created.binding);
+    assert.equal(wsCfg.workspacePath, created.binding.workspacePath);
+
+    const wsSvc = new ObsidiaryService(wsCfg, undefined, { asyncGit: false, asyncEmbeddings: false });
+    try {
+      // 1. Add 3 notes in workspace vault -> first Dream passes with effectiveMinChanged=1
+      const w1 = wsSvc.saveMemory({
+        title: 'Small Note One',
+        content: 'Core note 1',
+        type: 'project',
+        domain: 'project',
+        anchors: ['HANDOFF.md'],
+      });
+      wsSvc.saveMemory({ title: 'Small Note Two', content: 'Core note 2', type: 'reference', domain: 'tech' });
+      wsSvc.saveMemory({ title: 'Small Note Three', content: 'Core note 3', type: 'reference', domain: 'tech' });
+
+      const g1 = wsSvc.checkDreamGate({ minHours: 0, minChangedNotes: 5, scanThrottleMinutes: 0, recordScanThrottle: false });
+      assert.equal(g1.eligible, true);
+      assert.equal(g1.minChangedNotes, 1);
+
+      const pastMs = Date.now() - 10_000;
+      const d1 = wsSvc.dream({ applySafe: true, scope: 'full', nowMs: pastMs });
+      assert.equal(d1.staleNotes.length, 0, 'Relative anchor HANDOFF.md resolved via vault binding workspacePath');
+
+      // 2. After first Dream on 3-note vault: editing 1 note passes (effectiveMinChanged=1)
+      wsSvc.updateMemory({ target: w1.id, summary: 'Updated core note 1' });
+      const g2 = wsSvc.checkDreamGate({ minHours: 0, minChangedNotes: 5, scanThrottleMinutes: 0, recordScanThrottle: false });
+      assert.equal(g2.eligible, true);
+      assert.equal(g2.minChangedNotes, 1);
+
+      // 3. With 4 evergreen notes after Dream: 1 changed note is gated (effectiveMinChanged=2), 2 passes
+      const w4 = wsSvc.saveMemory({ title: 'Small Note Four', content: 'Core note 4', type: 'reference', domain: 'tech' });
+      // Backdate note timestamps deterministically to avoid same-second ISO wall-clock collisions
+      wsSvc.database.db.prepare("UPDATE notes SET updated = '2026-01-01T00:00:00+08:00'").run();
+      wsSvc.database.db
+        .prepare("INSERT INTO meta_info (key, value) VALUES ('last_dream_at', '2026-06-01T00:00:00+08:00') ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+        .run();
+      wsSvc.database.db.prepare("UPDATE notes SET updated = '2026-06-02T00:00:00+08:00' WHERE id = ?").run(w4.id);
+      const g3 = wsSvc.checkDreamGate({ minHours: 0, minChangedNotes: 5, scanThrottleMinutes: 0, recordScanThrottle: false });
+      assert.equal(g3.eligible, false);
+      assert.equal(g3.blockedBy, 'signal_gate');
+      assert.equal(g3.minChangedNotes, 2);
+
+      wsSvc.database.db.prepare("UPDATE notes SET updated = '2026-06-02T00:00:00+08:00' WHERE id = ?").run(w1.id);
+      const g4 = wsSvc.checkDreamGate({ minHours: 0, minChangedNotes: 5, scanThrottleMinutes: 0, recordScanThrottle: false });
+      assert.equal(g4.eligible, true);
+      assert.equal(g4.minChangedNotes, 2);
+
+      // 4. Clearing workspace_paths and anchors via memory_update removes workspace_routes cleanly
+      wsSvc.updateMemory({
+        target: w1.id,
+        workspacePaths: [wsDir],
+        anchors: ['HANDOFF.md'],
+        domain: 'project',
+        project: 'small-ws',
+      });
+      const routesBefore = wsSvc.database.db
+        .prepare('SELECT norm_path FROM workspace_routes WHERE note_id = ?')
+        .all(w1.id);
+      assert.equal(routesBefore.length, 1);
+
+      wsSvc.updateMemory({
+        target: w1.id,
+        workspacePaths: [],
+        anchors: [],
+        domain: 'tech',
+      });
+      const routesAfter = wsSvc.database.db
+        .prepare('SELECT norm_path FROM workspace_routes WHERE note_id = ?')
+        .all(w1.id);
+      assert.equal(routesAfter.length, 0);
+      const updatedNote = wsSvc.readNotes([w1.id]).found[0]!;
+      assert.equal(updatedNote.meta.domain, 'tech');
+      assert.equal(updatedNote.meta.workspace_paths, undefined);
+      assert.equal(updatedNote.meta.anchors, undefined);
+    } finally {
+      wsSvc.close();
+    }
+
+    // 5. Bidirectional assertWriteBoundary guards for memory_update payloads
+    assert.throws(
+      () =>
+        assertWriteBoundary({
+          targetVaultSlug: 'global',
+          workspacePaths: [wsDir],
+          project: 'small-ws',
+        }),
+      (err: unknown) => err instanceof WorkspaceVaultAccessError && err.code === 'CROSS_BOUNDARY_WRITE_BLOCKED',
+    );
+    assert.throws(
+      () =>
+        assertWriteBoundary({
+          targetVaultSlug: 'small-ws',
+          domain: 'profile',
+        }),
+      (err: unknown) => err instanceof WorkspaceVaultAccessError && err.code === 'CROSS_BOUNDARY_WRITE_BLOCKED',
+    );
+    void globalVaultPath;
+  });
+});

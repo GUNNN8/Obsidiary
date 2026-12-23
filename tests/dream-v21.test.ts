@@ -1541,3 +1541,225 @@ test('Batch 2 (H28 & #13-10): .dream-spawn.lock blocks duplicate spawns during q
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('P0 Auto-Dream: small-vault adaptive signal_gate, zero-cost disk anchor probe without verify_stale loop, 10-Profile orphan prior, and read-only bloatedNotes', async () => {
+  const { dir, vaultPath, service } = createIsolatedVault('obsidiary-p0-dream-');
+  const prevDisable = process.env.OBSIDIARY_DISABLE_BACKGROUND_DREAM;
+  try {
+    process.env.OBSIDIARY_DISABLE_BACKGROUND_DREAM = '1';
+    const wsRoot = path.join(dir, 'real-project');
+    fs.mkdirSync(wsRoot, { recursive: true });
+    const existingAnchorFile = path.join(wsRoot, 'README.md');
+    fs.writeFileSync(existingAnchorFile, '# OK\n', 'utf8');
+    const missingWsRoot = path.join(dir, 'deleted-workspace');
+
+    // 1. Fresh 1-note unseeded vault: first Dream passes with effectiveMinChanged=1; minChangedNotes=99 still blocks
+    const tinyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'obsidiary-tiny-1-'));
+    const tinyCfg = resolveConfig({ vaultPath: path.join(tinyDir, 'vault'), gitAutoSnapshot: false, syncDshAgentsMd: false });
+    const tinySvc = new ObsidiaryService(tinyCfg, undefined, { asyncGit: false, asyncEmbeddings: false });
+    try {
+      tinySvc.saveMemory({
+        title: 'Solo Project Note',
+        type: 'project',
+        domain: 'project',
+        project: 'solo',
+        content: 'Only note in this tiny vault.',
+        mode: 'create',
+      });
+      const gateZeroFirst = tinySvc.checkDreamGate({
+        minHours: 0,
+        minChangedNotes: 99,
+        scanThrottleMinutes: 0,
+        recordScanThrottle: false,
+      });
+      assert.equal(gateZeroFirst.eligible, false);
+      assert.equal(gateZeroFirst.blockedBy, 'signal_gate');
+
+      const gateFirstSmall = tinySvc.checkDreamGate({
+        minHours: 0,
+        minChangedNotes: 5,
+        scanThrottleMinutes: 0,
+        recordScanThrottle: false,
+      });
+      assert.equal(gateFirstSmall.eligible, true);
+      assert.equal(gateFirstSmall.minChangedNotes, 1);
+
+      tinySvc.dream({ applySafe: true, scope: 'full' });
+      const gateZeroAfter = tinySvc.checkDreamGate({
+        minHours: 0,
+        minChangedNotes: 5,
+        scanThrottleMinutes: 0,
+        recordScanThrottle: false,
+      });
+      assert.equal(gateZeroAfter.eligible, false);
+      assert.equal(gateZeroAfter.blockedBy, 'signal_gate');
+    } finally {
+      tinySvc.close();
+      fs.rmSync(tinyDir, { recursive: true, force: true });
+    }
+
+    // 2. Seeded vault: disk anchor probe (relative/absolute/URL/fragment/foreign OS)
+    const n1 = service.saveMemory({
+      title: 'Project Core Architecture',
+      type: 'project',
+      domain: 'project',
+      project: 'mini-app',
+      workspacePaths: [wsRoot, missingWsRoot],
+      anchors: [
+        'README.md',
+        'docs/missing-anchor.md',
+        'https://example.com/spec',
+        'README.md#section',
+        process.platform === 'win32' ? '/etc/hosts' : 'C:/Windows/System32/drivers/etc/hosts',
+      ],
+      content: 'Primary architecture note for mini-app.',
+      mode: 'create',
+    });
+
+    // 2. Global note with relative anchor and NO workspace_paths must NOT false-positive
+    const virtualOnly = service.saveMemory({
+      title: 'Global Relative Anchor Note',
+      type: 'reference',
+      domain: 'tech',
+      anchors: ['nonexistent-relative.md'],
+      content: 'Has no workspace_paths so relative anchor must not trigger false positive.',
+      mode: 'create',
+    });
+
+    // 3. Long note triggers read-only bloatedNotes advisory without affecting needsSemanticLlm
+    const bloated = service.saveMemory({
+      title: 'Bloated Technical Reference',
+      type: 'reference',
+      domain: 'tech',
+      content: 'Long durable reference paragraph with detail. '.repeat(90),
+      mode: 'create',
+    });
+
+    // 4. Isolated 10-Profile/* note suggests linking to 10-Profile/about-me.md
+    const aboutMe = service.saveMemory({
+      title: '个人档案',
+      type: 'profile',
+      domain: 'profile',
+      content: '用户个人背景。',
+      mode: 'create',
+    });
+    const tasteNote = service.saveMemory({
+      title: '阅读偏好',
+      type: 'preference',
+      domain: 'profile',
+      content: '偏爱硬核技术与历史社科长篇非虚构作品。',
+      mode: 'create',
+    });
+    // Ensure about-me lives at 10-Profile/about-me.md (createIsolatedVault doesn't run initVault)
+    const targetAboutRel = '10-Profile/about-me.md';
+    if (aboutMe.relPath.toLowerCase() !== targetAboutRel.toLowerCase()) {
+      const dst = path.join(vaultPath, targetAboutRel);
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.renameSync(path.join(vaultPath, aboutMe.relPath), dst);
+      service.ensureSynced(true);
+    }
+
+    // Read-only check: readNotes surfaces missingAnchors & missingWorkspacePaths immediately in verificationHint
+    const readCheck = service.readNotes([n1.id]).found[0]!;
+    assert.ok(readCheck.verificationHint?.includes('docs/missing-anchor.md'), `Expected missing anchor hint, got: ${readCheck.verificationHint}`);
+    assert.ok(readCheck.verificationHint?.includes(missingWsRoot), `Expected missing workspace hint, got: ${readCheck.verificationHint}`);
+
+    const report = service.dream({ applySafe: true, scope: 'full' });
+    assert.equal(report.skipped, false);
+
+    const n1Stale = report.staleNotes.find((s) => s.id === n1.id);
+    assert.ok(n1Stale, 'Note with missing anchor must be promoted into staleNotes even if fresh');
+    assert.deepEqual(n1Stale?.missingAnchors, ['docs/missing-anchor.md']);
+    assert.equal(
+      report.staleNotes.some((s) => s.id === virtualOnly.id),
+      false,
+      'Relative anchor without workspace_paths must not false-positive',
+    );
+    const brokenWs = report.brokenWorkspacePaths?.find((b) => b.id === n1.id);
+    assert.ok(brokenWs?.missingPaths.includes(missingWsRoot));
+    assert.ok(report.bloatedNotes?.some((b) => b.id === bloated.id && b.charCount > 3500));
+
+    const tasteOrphan = report.orphanNotes.find((o) => o.id === tasteNote.id);
+    assert.ok(
+      tasteOrphan?.suggestedLinks.some((s) => s.title === '个人档案'),
+      'Isolated 10-Profile/* note should suggest linking to about-me',
+    );
+
+    // 5. After first Dream with zero changes -> signal_gate blocks (changed=0 < 1)
+    const gateAfterNoChange = service.checkDreamGate({
+      minHours: 0,
+      minChangedNotes: 5,
+      scanThrottleMinutes: 0,
+      recordScanThrottle: false,
+    });
+    assert.equal(gateAfterNoChange.eligible, false);
+    assert.equal(gateAfterNoChange.blockedBy, 'signal_gate');
+
+    // 6. Verify verify_stale alone NEVER sets needsSemanticLlm=true and worker NEVER writes dream-pending.json
+    const loopRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'obsidiary-p0-noloop-'));
+    const loopVaultPath = path.join(loopRoot, 'vault');
+    const loopSvc = new ObsidiaryService(
+      resolveConfig({ vaultPath: loopVaultPath, gitAutoSnapshot: false, syncDshAgentsMd: false }),
+      undefined,
+      { asyncGit: false, asyncEmbeddings: false },
+    );
+    let loopClosed = false;
+    try {
+      const loopWs = path.join(loopRoot, 'live-ws');
+      fs.mkdirSync(loopWs, { recursive: true });
+      const s1 = loopSvc.saveMemory({
+        title: 'Only Missing Anchor Note',
+        type: 'project',
+        domain: 'project',
+        project: 'loop-check',
+        workspacePaths: [loopWs],
+        anchors: ['gone-file.md'],
+        content: 'Has missing anchor on real root.',
+        mode: 'create',
+      });
+      const s2 = loopSvc.saveMemory({
+        title: 'Partner Note',
+        type: 'entity',
+        domain: 'entity',
+        content: 'Entity anchor.',
+        mode: 'create',
+      });
+      loopSvc.linkMemories({ from: s1.id, to: s2.id, relationType: 'uses' });
+      const noLoopReport = loopSvc.dream({ applySafe: false, scope: 'full' });
+      assert.ok(noLoopReport.staleNotes.some((s) => s.id === s1.id && s.missingAnchors?.includes('gone-file.md')));
+      assert.ok(noLoopReport.deltaBrief?.workItems.some((w) => w.kind === 'verify_stale'));
+      assert.deepEqual(
+        noLoopReport.deltaBrief?.workItems.filter((w) => w.kind !== 'verify_stale'),
+        [],
+      );
+      assert.equal(noLoopReport.deltaBrief?.needsSemanticLlm, false, 'verify_stale alone must NOT set needsSemanticLlm=true');
+
+      loopSvc.close();
+      loopClosed = true;
+      const workerRes = await runDreamWorker({
+        vaultPath: loopVaultPath,
+        trigger: 'test-no-verify-stale-loop',
+        force: true,
+        skipQuiescence: true,
+        configOverrides: {
+          gitAutoSnapshot: false,
+          syncDshAgentsMd: false,
+          dream: {
+            tier2HostDelegation: true,
+            llm: undefined,
+          },
+        },
+      });
+      assert.equal(workerRes.pendingWritten ?? false, false);
+      assert.equal(readDreamPending(loopVaultPath), null);
+    } finally {
+      if (!loopClosed) loopSvc.close();
+      fs.rmSync(loopRoot, { recursive: true, force: true });
+    }
+  } finally {
+    service.close();
+    if (prevDisable === undefined) delete process.env.OBSIDIARY_DISABLE_BACKGROUND_DREAM;
+    else process.env.OBSIDIARY_DISABLE_BACKGROUND_DREAM = prevDisable;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

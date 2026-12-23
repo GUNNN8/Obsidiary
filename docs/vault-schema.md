@@ -58,7 +58,7 @@ visibility: shared            # shared (default) | local-only | private (strictl
 status: active                # active | draft | superseded | archived
 pinned: false                 # true pins the pointer into MEMORY.md's core section
 confidence: high              # high | medium | low
-summary: Concise one-line hook shown in MEMORY.md and low-token recall results
+summary: Concise one-line hook (<=115 chars auto-derived/merged) shown in MEMORY.md and low-token recall results
 context: Home workstation     # Optional: scope context enabling multi-context COEXIST
 consolidation_count: 0        # Written only when > 0; caps recursive Auto-Dream merges
 tags:
@@ -133,6 +133,8 @@ Frontmatter parsing enforces the following normalization and fail-closed rules a
 ## 5. `MEMORY.md` Hot Pointer Index
 
 - **Hard Ceiling**: Strictly `<= 200` lines and `<= 16 KB` to protect model context budgets.
+- **Summary & Hook Budget**: `deriveSummary` and `mergeSummaryOnAppend` default to `115` chars (stripping wikilink paths and inline `#tags` and truncating cleanly at clause/punctuation boundaries) so summaries fit inside both `MEMORY.md` (`128` chars, also punctuation-boundary truncated) and DSH context cards (`120` chars) with zero mid-word ellipsis. Incremental `saveMemory(mode: "upsert")` protects existing evergreen summaries by merging supplied `summary` hooks instead of overwriting them (except when the incoming summary already contains the existing primary clause); full replacement requires `memory_update({ summary })` or `mode: "overwrite"`.
+- **Evergreen Anti-Changelog Hygiene**: Update changed facts in-place via `memory_update(find_text, replace_text)` rather than appending contradictory lines, and keep rolling patch changelogs, one-off test counts, or unrelated incidental fixes out of evergreen project notes.
 - **Pointer-Only Format**: Each entry is a single concise line `- [[rel/path|Title]] (\`rel/path.md\`) — one-line hook`, never dumping full note prose into `MEMORY.md`.
 - **Distinct Scope Titles**:
   - Global Vault: `# MEMORY — Obsidiary 全局热记忆指针索引`

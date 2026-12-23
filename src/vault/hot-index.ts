@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { formatLocalIsoTimestamp, toForwardSlash, type ObsidiaryConfig } from '../config.js';
 import type { MemoryDomain, MemoryStatus, MemoryType, MemoryVisibility } from '../types.js';
+import { truncateSummaryCleanly } from './frontmatter.js';
 import { atomicWriteFileSync, withVaultWriteLock } from './lock.js';
 
 export const MANAGED_FENCE_START = '<!-- OBSIDIARY:START -->';
@@ -31,8 +32,7 @@ export interface HotIndexNoteRow {
 
 function oneLineHook(text: string, maxLen = 128): string {
   const clean = text.replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim();
-  if (clean.length <= maxLen) return clean;
-  return `${clean.slice(0, maxLen - 3)}...`;
+  return truncateSummaryCleanly(clean, maxLen);
 }
 
 function formatPointerLine(row: HotIndexNoteRow): string {
@@ -155,11 +155,11 @@ export function buildHotMemoryMarkdown(
     lines.push(
       `- 本索引仅覆盖当前工作区专属库 \`@${wsSlug}\`；写/改/删本项目记忆时必须显式传 \`vault: "${wsSlug}"\`，通用个人画像/偏好写回 \`vault: "global"\`。`,
     );
-    lines.push('- 仅沉淀本项目跨会话复用的架构决策、约定、踩坑与关键上下文；不存一次性任务流水或可直接从代码推导的事实。');
+    lines.push('- 仅沉淀本项目跨会话复用的架构决策、约定、踩坑与关键上下文；旧事实变更用 `memory_update(find_text, replace_text)` 就地替换，勿追加版本号流水或单次测试数。');
     lines.push('- 事实变化时使用 `memory_update` 标记 `superseded` 而非重复堆积；`private` 记忆已被硬隔离。');
   } else {
     lines.push('- 反问前先查记忆：本索引仅存简短摘要而非全文。当用户问题隐含个人身份/背景/偏好（如学校、城市、公司、设备、既有项目）且此处未写明细节时，切勿假定库里没有或直接反问用户，应先调用 `memory_recall`（支持中英文 + 知识图谱多跳联想）或 `memory_read`（如 `10-Profile/about-me`）。');
-    lines.push('- 仅沉淀长期复用的偏好、原则（含 Why / How to apply）、关键决策与项目上下文；不存一次性任务流水或可直接从代码推导的事实。');
+    lines.push('- 仅沉淀长期复用的偏好、原则（含 Why / How to apply）、关键决策与项目上下文；旧事实变更用 `memory_update(find_text, replace_text)` 就地替换，勿追加版本号流水或单次测试数。');
     lines.push('- 事实变化时使用 `memory_update` 标记 `superseded` 而非重复堆积；`private` 记忆已被硬隔离。');
   }
 

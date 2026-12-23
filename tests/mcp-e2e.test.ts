@@ -276,18 +276,21 @@ test('MCP stdio server end-to-end protocol round-trip and privacy enforcement', 
     assert.ok(graphRes.nodes.some((n) => n.title === '跨 Agent 互通验证偏好'));
 
     // Register a workspace-bound project note and verify memory_bootstrap cwd auto-routing
-    await client.callTool({
-      name: 'memory_save',
-      arguments: {
-        title: 'Demo E2E Project',
-        type: 'project',
-        domain: 'project',
-        project: 'demo-e2e',
-        workspace_paths: [path.dirname(vaultPath)],
-        content: 'Workspace project fixture for MCP bootstrap routing.',
-        source_agent: 'antigravity',
-      },
-    });
+    const projSaved = parseToolJson(
+      await client.callTool({
+        name: 'memory_save',
+        arguments: {
+          title: 'Demo E2E Project',
+          type: 'project',
+          domain: 'project',
+          project: 'demo-e2e',
+          workspace_paths: [path.dirname(vaultPath)],
+          anchors: ['package.json'],
+          content: 'Workspace project fixture for MCP bootstrap routing.',
+          source_agent: 'antigravity',
+        },
+      }),
+    );
 
     // Bootstrap & Dream audit
     const bootRes = parseToolJson(
@@ -297,6 +300,73 @@ test('MCP stdio server end-to-end protocol round-trip and privacy enforcement', 
       }),
     );
     assert.equal(bootRes.matchedProject, 'demo-e2e');
+
+    // memory_update metadata repair: update domain/project and clear workspace_paths + anchors
+    parseToolJson(
+      await client.callTool({
+        name: 'memory_update',
+        arguments: {
+          target: projSaved.id as string,
+          workspace_paths: [],
+          anchors: [],
+          domain: 'tech',
+          project: 'demo-e2e-renamed',
+        },
+      }),
+    );
+    const projAfter = parseToolJson(
+      await client.callTool({
+        name: 'memory_read',
+        arguments: { targets: [projSaved.id as string] },
+      }),
+    ) as { found: { meta: { domain: string; project?: string; workspace_paths?: string[]; anchors?: string[] } }[] };
+    assert.equal(projAfter.found[0]?.meta.domain, 'tech');
+    assert.equal(projAfter.found[0]?.meta.project, 'demo-e2e-renamed');
+    assert.equal(projAfter.found[0]?.meta.workspace_paths, undefined);
+    assert.equal(projAfter.found[0]?.meta.anchors, undefined);
+
+    // Bidirectional cross-boundary guard via MCP memory_update
+    const wsRoot = path.join(dir, 'mcp-isolated-ws');
+    fs.mkdirSync(wsRoot, { recursive: true });
+    parseToolJson(
+      await client.callTool({
+        name: 'memory_vault_create',
+        arguments: { workspace_path: wsRoot, slug: 'mcp-iso' },
+      }),
+    );
+    const globalToLocalBlocked = await client.callTool({
+      name: 'memory_update',
+      arguments: {
+        target: saved.id as string,
+        vault: 'global',
+        workspace_paths: [wsRoot],
+      },
+    });
+    assert.equal((globalToLocalBlocked as { isError?: boolean }).isError, true);
+
+    const wsNote = parseToolJson(
+      await client.callTool({
+        name: 'memory_save',
+        arguments: {
+          vault: 'mcp-iso',
+          cwd: wsRoot,
+          title: 'MCP Iso Note',
+          type: 'project',
+          domain: 'project',
+          content: 'Isolated project note.',
+        },
+      }),
+    );
+    const localToGlobalBlocked = await client.callTool({
+      name: 'memory_update',
+      arguments: {
+        target: wsNote.id as string,
+        vault: 'mcp-iso',
+        cwd: wsRoot,
+        domain: 'profile',
+      },
+    });
+    assert.equal((localToGlobalBlocked as { isError?: boolean }).isError, true);
 
     const dreamRes = parseToolJson(
       await client.callTool({
