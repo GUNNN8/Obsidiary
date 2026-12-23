@@ -1,6 +1,6 @@
 {
   "name": "@gunnn8/obsidiary",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Obsidiary — Local-first, Obsidian-backed, vendor-neutral long-term memory infrastructure for AI Agents (Antigravity, DeepSeek Harness, Claude Code, Claude Desktop, Codex, and any MCP/CLI agent).",
   "type": "module",
   "license": "MIT",

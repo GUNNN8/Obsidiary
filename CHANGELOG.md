@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-24
+
+### Fixed
+- **Summary Hygiene & Primary Summary Protection**: Tightened `deriveSummary` and `mergeSummaryOnAppend` default length limits to `115` chars (fitting inside `MEMORY.md` `128` chars and DSH `120` chars with punctuation-boundary truncation), cleaned wikilinks/inline `#tags` in `deriveSummary`, added reverse-containment detection to prevent duplicate prefixes on evolved summaries, and ensured incremental `memory_save(mode: "upsert")` merges incoming local `summary` hooks instead of clobbering existing evergreen primary summaries.
+- **Zero-Cost Disk Anchor & Workspace Liveness (No Background `verify_stale` Loop)**: Added platform-aware `anchors` and `workspace_paths` existence probing in Auto-Dream L1 and foreground `readNotes` `verificationHint` (falling back to a Workspace Vault's bound `workspacePath`, skipping URIs and foreign-OS absolute paths, and never falling back to `process.cwd()`/`vaultPath`); strictly excluded `verify_stale` from `deltaBrief.needsSemanticLlm` and `dream-pending.json` so background workers never loop on unactionable checks.
+- **Small-Vault Adaptive Auto-Dream Gate**: Adapted `signal_gate` when using default thresholds (`minChangedNotes <= 5`) on small vaults with `1–4` active evergreen notes (`1` before the first Dream; `1` for `<= 3` notes or `2` for `4` notes afterward) so small Workspace Vaults no longer starve.
+- **`memory_update` Metadata Repair & Bidirectional Boundary Guards**: Added `workspace_paths` (accepting `[]` to clear stale routes), `anchors` (`[]` to clear), `domain`, and non-empty `project` repair support to `memory_update`; enforced `assertWriteBoundary` unconditionally across both global and workspace vaults; added client-handshake `source_agent` inference for MCP writes.
+- **Orphan Prior, Read-Only `bloatedNotes`, & Evergreen Writing Protocol**: Added `10-Profile/about-me.md` link prior for isolated profile notes (scoping incremental `link_orphan` items to dirty notes/candidates), added read-only `bloatedNotes` reporting (`body.length > 3500`, never auto-rewritten by background LLMs), updated agent rules/hot-index prompts to distinguish in-place `memory_update(find_text, replace_text)` from `upsert` and discourage rolling changelogs/test-count logs, and added full write-lifecycle regression tests (`131/131` passing).
+
 ## [0.2.0] - 2026-12-17
 
 ### Added
