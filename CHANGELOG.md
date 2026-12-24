@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-25
+
+### Fixed
+- **CJK-Aware Summary Truncation & Explicit Summary Convergence**: Upgraded `truncateSummaryCleanly` to prefer strong punctuation/closing-bracket boundaries before falling back to spaces, skip ASCII spaces immediately preceded by CJK characters (avoiding mid-phrase cuts like `返回 webm` or `开源项目配 .local-docs/`), and drop unclosed trailing parenthetical groups; applied `normalizeSummaryHook` (`<=115` chars) to explicit `summary` arguments on `memory_save`, `memory_update`, and `memory_merge` (plus dynamic-date fix in `tests/dream-v21.test.ts`).
+- **Small-Model Friendly MCP Tool Descriptions & Multi-Client Write Protocols**: Tightened `memory_save` / `memory_update` schema descriptions (`summary <= 115`, encouraging 1–2 `relations` to prevent orphan notes, keeping transient logs out of evergreen notes) and aligned DSH native plugin (`buildDshProtocolText`), Antigravity rules, and managed client instruction blocks (`buildManagedAgentInstructionsBlock`).
+
 ## [0.2.1] - 2026-12-24
 
 ### Fixed

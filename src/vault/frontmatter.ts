@@ -331,11 +331,36 @@ function extractAppendHooks(snippet: string): string[] {
   return hooks;
 }
 
+const CJK_CHAR_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]/;
+
 function stripTrailingEllipsisAndDangling(text: string): string {
   return text
     .replace(/(?:\.\.\.|…)+$/g, '')
     .replace(/[\s（(\[【《「『、，,；;：:/\-—]+$/g, '')
     .trimEnd();
+}
+
+function dropUnclosedTrailingGroup(text: string, minKeepLen: number): string {
+  const pairs: readonly [string, string][] = [
+    ['（', '）'],
+    ['(', ')'],
+    ['【', '】'],
+    ['[', ']'],
+    ['《', '》'],
+    ['「', '」'],
+    ['『', '』'],
+  ];
+  let current = text;
+  for (const [open, close] of pairs) {
+    const lastOpen = current.lastIndexOf(open);
+    if (lastOpen !== -1 && lastOpen > current.lastIndexOf(close)) {
+      const candidate = stripTrailingEllipsisAndDangling(current.slice(0, lastOpen));
+      if (candidate.length >= minKeepLen) {
+        current = candidate;
+      }
+    }
+  }
+  return current;
 }
 
 export function truncateSummaryCleanly(text: string, maxLen: number): string {
@@ -344,18 +369,57 @@ export function truncateSummaryCleanly(text: string, maxLen: number): string {
   const budget = Math.max(8, maxLen - 3);
   let slice = clean.slice(0, budget);
   const minBreak = Math.floor(budget * 0.65);
+
+  // Pass 1: Prefer strong punctuation or closing brackets so CJK+ASCII spacing never cuts mid-phrase
+  let cutIndex = -1;
+  let includeBoundaryChar = false;
   for (let i = slice.length - 1; i >= minBreak; i--) {
     const ch = slice[i]!;
-    if ('；;，,。、 ）)]】》」』'.includes(ch)) {
-      slice = '；;，,。、 '.includes(ch) ? slice.slice(0, i) : slice.slice(0, i + 1);
+    if ('；;，,。、）)]】》」』'.includes(ch)) {
+      cutIndex = i;
+      includeBoundaryChar = '）)]】》」』'.includes(ch);
       break;
     }
   }
-  const tidied = stripTrailingEllipsisAndDangling(slice);
+
+  // Pass 2: Fall back to ASCII word spaces ONLY when not immediately preceded by a CJK character
+  if (cutIndex === -1) {
+    for (let i = slice.length - 1; i >= minBreak; i--) {
+      if (slice[i] === ' ') {
+        const prev = i > 0 ? slice[i - 1]! : '';
+        if (prev && !CJK_CHAR_RE.test(prev)) {
+          cutIndex = i;
+          includeBoundaryChar = false;
+          break;
+        }
+      }
+    }
+  }
+
+  if (cutIndex !== -1) {
+    slice = includeBoundaryChar ? slice.slice(0, cutIndex + 1) : slice.slice(0, cutIndex);
+  }
+
+  const tidied = dropUnclosedTrailingGroup(
+    stripTrailingEllipsisAndDangling(slice),
+    Math.floor(budget * 0.55),
+  );
   if (!tidied) {
     return `${clean.slice(0, budget).trimEnd()}...`;
   }
   return `${tidied}...`;
+}
+
+export function normalizeSummaryHook(
+  raw: string | undefined,
+  fallbackTitle: string,
+  maxLen = 115,
+): string {
+  const oneLine = (raw ?? '').replace(/\r?\n/g, ' ').trim();
+  if (!oneLine) return truncateSummaryCleanly(fallbackTitle, maxLen);
+  const cleaned = cleanSummaryHookText(oneLine);
+  if (!cleaned) return truncateSummaryCleanly(fallbackTitle, maxLen);
+  return truncateSummaryCleanly(cleaned, maxLen);
 }
 
 /**

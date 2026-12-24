@@ -84,6 +84,7 @@ import {
   deriveSummary,
   mergeSummaryOnAppend,
   normalizeRelationType,
+  normalizeSummaryHook,
   normalizeWikilinkTarget,
   parseWikilink,
   patchMarkdownObservations,
@@ -1384,7 +1385,9 @@ export class ObsidiaryService {
             incomingSummary || composedSnippet,
             cleanTitle,
           )
-        : incomingSummary || deriveSummary(finalBody, cleanTitle);
+        : incomingSummary
+          ? normalizeSummaryHook(incomingSummary, cleanTitle)
+          : deriveSummary(finalBody, cleanTitle);
       finalMeta = {
         ...parsedExisting.meta,
         title: cleanTitle,
@@ -1430,7 +1433,9 @@ export class ObsidiaryService {
         status: 'active',
         ...(input.pinned ? { pinned: true } : {}),
         confidence: input.confidence ?? 'high',
-        summary: input.summary?.trim() || deriveSummary(finalBody, cleanTitle),
+        summary: input.summary?.trim()
+          ? normalizeSummaryHook(input.summary, cleanTitle)
+          : deriveSummary(finalBody, cleanTitle),
         ...(input.context?.trim() ? { context: input.context.trim() } : {}),
         tags: [...new Set((input.tags ?? []).map((t) => t.toLowerCase().replace(/^#/, '')))],
         ...(input.anchors && input.anchors.length > 0 ? { anchors: input.anchors } : {}),
@@ -1645,8 +1650,11 @@ export class ObsidiaryService {
       }
     }
 
-    if (input.summary !== undefined) nextMeta.summary = input.summary.trim();
-    else if (input.content !== undefined) nextMeta.summary = deriveSummary(nextBody, nextMeta.title);
+    if (input.summary !== undefined) {
+      nextMeta.summary = normalizeSummaryHook(input.summary, nextMeta.title);
+    } else if (input.content !== undefined) {
+      nextMeta.summary = deriveSummary(nextBody, nextMeta.title);
+    }
     if (input.context !== undefined) {
       const cleanCtx = input.context.trim();
       if (cleanCtx) nextMeta.context = cleanCtx;
@@ -1996,7 +2004,9 @@ export class ObsidiaryService {
     const nextWinnerMeta: MemoryFrontmatter = {
       ...parsedWinner.meta,
       ...(mergedWorkspaces.length > 0 ? { workspace_paths: mergedWorkspaces } : {}),
-      ...(input.summary?.trim() ? { summary: input.summary.trim() } : {}),
+      ...(input.summary?.trim()
+        ? { summary: normalizeSummaryHook(input.summary, parsedWinner.meta.title) }
+        : {}),
       tags: mergedTags,
       ...(mergedAnchors.length > 0 ? { anchors: mergedAnchors } : {}),
       ...(mergedRelations.length > 0 ? { relations: mergedRelations } : {}),

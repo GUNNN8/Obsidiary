@@ -5,7 +5,7 @@ export function buildAntigravityPluginJson(): string {
     {
       name: 'obsidiary',
       displayName: 'Obsidiary',
-      version: '0.2.1',
+      version: '0.2.2',
       logo: 'assets/logo.svg',
       description:
         'Obsidiary — Local-first Obsidian-backed long-term memory infrastructure with CJK+English hybrid search, HippoRAG PPR knowledge graph, bi-temporal evolution, SessionStart/PreInvocation/Stop hooks, and an interactive Control Plane MCP App.',
@@ -215,10 +215,10 @@ export function buildAntigravityRulesMd(vaultPath: string): string {
   1. 个人身份背景、主力电脑硬件与本地环境（CPU/GPU/内存/磁盘/主力工具路径）；
   2. 稳定的沟通/工作/技术偏好与明确纠偏反馈（\`type: "feedback"\` 写清 \`why\` 与 \`how_to_apply\`）；
   3. 跨会话复用的架构决策、长期项目约定（项目记忆请附带 \`project\` 短英文标识与 \`workspace_paths\` 启用目录路由）、学习/生活重要近况；
-  若热索引尚未覆盖，**直接顺手 1 步调用 \`memory_save\`** 静默写入活跃记忆（默认 \`upsert\` 自动安全增量合并、绝不覆写老内容，且有 \`history.sqlite\` 随时回滚）；**同篇内旧事实变更**（状态切换/路径迁移/版本覆盖）改用 \`memory_update({ target, find_text, replace_text })\` 就地替换，勿往后追加造成新旧打架；若本次属于架构迁移或旧方案正式下线，同步对旧篇调用 \`memory_update({ target, superseded_by })\` 归档：
+  若热索引尚未覆盖，**直接顺手 1 步调用 \`memory_save\`** 静默写入活跃记忆（默认 \`upsert\` 自动安全增量合并、绝不覆写老内容，且有 \`history.sqlite\` 随时回滚；新建笔记顺手填 1–2 条 \`relations\` 关联既有主题/实体防孤岛，\`summary\` 控制在 115 字内，引用本地文件/脚本写进 \`anchors\`）；**同篇内旧事实变更**（状态切换/路径迁移/版本覆盖）改用 \`memory_update({ target, find_text, replace_text })\` 就地替换，勿往后追加造成新旧打架；若本次属于架构迁移或旧方案正式下线，同步对旧篇调用 \`memory_update({ target, superseded_by })\` 归档：
   - **不要**为此去读 \`SKILL.md\`、读 \`principles.md\` 或逛 \`memory_graph\`；
   - **不要**在 \`memory_save\` 返回成功后再次 \`read_file\` 复查文件，也不要大段刷屏播报“已保存记忆”；
-  - **坚决不存**：一次性临时报错/调试流水、当前任务进度、版本号滚动记录、单次测试通过数、无关顺手修插件、读代码/跑 \`git log\` 直接可得的仓库事实、密钥/凭据与纯知识问答。
+  - **坚决不存**：一次性临时报错/补测/下载流水、临时脚本路径、当前任务进度、版本号滚动记录、单次测试通过数、无关顺手修插件、读代码/跑 \`git log\` 直接可得的仓库事实、密钥/凭据与纯知识问答。
 - **1 步直删**：用户明确要求“忘掉/删除”某条记忆且热索引/预召回已有标题或路径时，**直接 1 步调用 \`memory_delete\`**，严禁用终端命令手动删文件。
 - **深度路径（仅复杂任务）**：涉及跨项目架构决策、深度历史排查时，再按 \`memory_recall\` → 精选 1~3 篇 \`memory_read\`；仅当用户明确要求“整理记忆库 / dream / 检查图谱”时才读取 \`obsidiary\` 技能。
 

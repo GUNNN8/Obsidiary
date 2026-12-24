@@ -372,6 +372,36 @@ test('P0 incremental upsert protects existing primary summary against local summ
       });
       const afterExplicit = svc.readNotes([incRes.id]).found[0]!;
       assert.equal(afterExplicit.meta.summary, '人工精修后的极简总摘要');
+
+      // 4. Oversized explicit summary on saveMemory(create/overwrite) and updateMemory is auto-converged to <=115 chars cleanly
+      const oversizedSummary =
+        '示例媒体管线的完整工作流：第一步完成接口认证与令牌获取（无头浏览器失败、桌面调试端口稳定通过），第二步调用下载接口返回 webm 媒体流，第三步本地转码为高码率音频并内嵌封面元数据，第四步清理临时缓存目录。';
+      const createdLongSum = svc.saveMemory({
+        title: '超长摘要自动收敛测试',
+        type: 'reference',
+        domain: 'tech',
+        summary: oversizedSummary,
+        content: '测试显式超长摘要在新建写入时自动收敛。',
+        sourceAgent: 'dsh',
+      });
+      const savedLong = svc.readNotes([createdLongSum.id]).found[0]!;
+      assert.ok(
+        savedLong.meta.summary.length <= 115,
+        `Expected saved explicit summary <= 115 chars, got ${savedLong.meta.summary.length}: ${savedLong.meta.summary}`,
+      );
+      assert.equal(savedLong.meta.summary.includes('返回...'), false);
+
+      svc.updateMemory({
+        target: createdLongSum.id,
+        summary: oversizedSummary,
+        sourceAgent: 'dsh',
+      });
+      const updatedLong = svc.readNotes([createdLongSum.id]).found[0]!;
+      assert.ok(
+        updatedLong.meta.summary.length <= 115,
+        `Expected updated explicit summary <= 115 chars, got ${updatedLong.meta.summary.length}: ${updatedLong.meta.summary}`,
+      );
+      assert.equal(updatedLong.meta.summary.includes('返回...'), false);
     } finally {
       svc.close();
     }

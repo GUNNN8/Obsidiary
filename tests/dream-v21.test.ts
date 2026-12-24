@@ -713,13 +713,15 @@ test('H1: visibility="local-only" notes are excluded from remote Dream LLM worke
     visibility: 'local-only',
     mode: 'create',
   });
-  const localDailyRel = '00-Inbox/daily/2026-12-10.md';
+  const todayStr = new Date().toISOString().slice(0, 10);
+  const todayIso = `${todayStr}T09:00:00+08:00`;
+  const localDailyRel = `00-Inbox/daily/${todayStr}.md`;
   fs.mkdirSync(path.join(vaultPath, '00-Inbox', 'daily'), { recursive: true });
   fs.writeFileSync(
     path.join(vaultPath, localDailyRel),
     `---
-id: mem_daily_local_only_20261210
-title: 每日流水 2026-12-10
+id: mem_daily_local_only_${todayStr.replace(/-/g, '')}
+title: 每日流水 ${todayStr}
 type: episodic
 domain: work
 visibility: local-only
@@ -728,13 +730,13 @@ confidence: medium
 summary: 本地仅存流水
 tags:
   - daily
-valid_from: 2026-12-10T09:00:00+08:00
+valid_from: ${todayIso}
 source_agent: test
-created: 2026-12-10T09:00:00+08:00
-updated: 2026-12-10T09:00:00+08:00
+created: ${todayIso}
+updated: ${todayIso}
 ---
 
-# 每日流水 2026-12-10
+# 每日流水 ${todayStr}
 
 - 09:00 LOCAL-ONLY-DAILY-4433 绝不能发送到远程 LLM
 `,

@@ -334,7 +334,7 @@ export function createObsidiaryMcpServer(
   const server = new McpServer(
     {
       name: 'obsidiary',
-      version: '0.2.1',
+      version: '0.2.2',
     },
     {
       instructions: buildMcpServerInstructions(service.config.vaultPath),
@@ -704,13 +704,20 @@ export function createObsidiaryMcpServer(
         content: z
           .string()
           .optional()
-          .describe('Markdown body; optional when structured observations/why/how_to_apply are supplied'),
+          .describe(
+            'Evergreen Markdown body (optional when observations/why/how_to_apply are supplied); keep durable and omit transient download/test/debug logs or throwaway temp script paths',
+          ),
         type: z.enum(MEMORY_TYPES).describe('Memory archetype'),
         domain: z.enum(MEMORY_DOMAINS).describe('Target domain (profile/life/learning/work/tech/project/entity)'),
         vault: vaultScopeSchema.vault,
         cwd: vaultScopeSchema.cwd,
         cross_workspace: vaultScopeSchema.cross_workspace,
-        summary: z.string().optional().describe('One-line hook summary for MEMORY.md index and compact recall'),
+        summary: z
+          .string()
+          .optional()
+          .describe(
+            'Concise one-line hook (<=115 chars; longer inputs are cleanly truncated at punctuation boundaries) for MEMORY.md index and compact recall',
+          ),
         context: z.string().optional().describe('Optional scenario/scope label (e.g. "公司环境" or "前端项目") to support multi-scenario coexistence'),
         observations: z
           .array(
@@ -736,7 +743,9 @@ export function createObsidiaryMcpServer(
             }),
           )
           .optional()
-          .describe('Typed semantic relations synced to YAML and [[wikilinks]]'),
+          .describe(
+            'Typed semantic relations synced to YAML and [[wikilinks]]; include 1-2 links to existing related notes (e.g. "10-Profile/about-me" or a related topic/entity) to avoid orphan notes',
+          ),
         anchors: z.array(z.string()).optional().describe('Related local file paths or URLs for freshness verification'),
         visibility: z.enum(MEMORY_VISIBILITIES).optional().describe('shared (default), local-only, or private (blocked from cloud agents)'),
         pinned: z.boolean().optional().describe('Pin into the core section of MEMORY.md'),
@@ -828,7 +837,12 @@ export function createObsidiaryMcpServer(
         section_heading: z.string().optional().describe('Surgical edit: Markdown heading text to replace only that section (pair with section_content)'),
         section_content: z.string().optional().describe('Surgical edit: new content for section_heading'),
         allow_shrink: z.boolean().optional().describe('Explicitly allow >50% body shrink during full content replacement (must be paired with expected_content_hash)'),
-        summary: z.string().optional(),
+        summary: z
+          .string()
+          .optional()
+          .describe(
+            'Concise one-line hook (<=115 chars; longer inputs are cleanly truncated at punctuation boundaries)',
+          ),
         context: z.string().optional().describe('Optional scenario/scope label for multi-context coexistence'),
         expected_content_hash: z
           .string()

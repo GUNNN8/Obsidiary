@@ -7,11 +7,13 @@ import {
   extractInlineTags,
   formatWikilink,
   mergeSummaryOnAppend,
+  normalizeSummaryHook,
   parseMemoryMarkdown,
   parseWikilink,
   patchMarkdownObservations,
   serializeMemoryMarkdown,
   syncRelationsSection,
+  truncateSummaryCleanly,
 } from '../src/vault/frontmatter.js';
 
 test('forgiving parser handles plain human Obsidian note without frontmatter', () => {
@@ -473,4 +475,53 @@ test('P0 summary hygiene: 115-char budget, wikilink/tag cleaning in deriveSummar
   const protectedMerge = mergeSummaryOnAppend(base, localHook, 'Fallback');
   assert.ok(protectedMerge.startsWith(base), `Expected existing primary summary preserved, got: ${protectedMerge}`);
   assert.ok(protectedMerge.includes(localHook));
+});
+
+test('Summary truncation prefers punctuation over CJK+ASCII transition spaces and strips unclosed trailing brackets', () => {
+  // 1. Mixed CJK+ASCII spacing ("开源项目配 .local-docs/") must cut at the preceding semicolon, not after "配"
+  const cjkSpaceSample =
+    '跨项目复用的工程与协作原则（Why + How to apply）：文档先行四步闭环；内部开发文档（PRD/规格/TODO/交接等）仅留本地不推 GitHub，仓库只推送 README 与面向用户的关键文档（使用手册/维修手册/教程）；开源项目配 .local-docs/ 物理隔离与隐私门禁';
+  const cut128 = truncateSummaryCleanly(cjkSpaceSample, 128);
+  assert.ok(cut128.length <= 128, `Expected <= 128 chars, got ${cut128.length}: ${cut128}`);
+  assert.equal(cut128.includes('开源项目配'), false, `Must not cut mid-phrase on CJK+ASCII space: ${cut128}`);
+  assert.ok(cut128.endsWith('（使用手册/维修手册/教程）...'), `Expected clean clause boundary, got: ${cut128}`);
+
+  // 2. At 115 chars, cuts cleanly at prior comma without trailing half-clause
+  const cut115 = truncateSummaryCleanly(cjkSpaceSample, 115);
+  assert.ok(cut115.length <= 115, `Expected <= 115 chars, got ${cut115.length}: ${cut115}`);
+  assert.ok(cut115.endsWith('仅留本地不推 GitHub...'), `Expected clean comma boundary, got: ${cut115}`);
+
+  // 2b. When an unclosed parenthetical group lands at the truncation edge with no closer punctuation, drop the unclosed group cleanly
+  const unclosedGroupSample =
+    '跨项目工程与协作规范：坚持本地优先存储并配套自动隐私门禁（涵盖配置文件/临时脚本/构建产物/密钥检测）';
+  const cutUnclosed = truncateSummaryCleanly(unclosedGroupSample, 44);
+  assert.ok(cutUnclosed.length <= 44, `Expected <= 44 chars, got ${cutUnclosed.length}: ${cutUnclosed}`);
+  assert.equal(
+    (cutUnclosed.match(/（/g)?.length ?? 0),
+    (cutUnclosed.match(/）/g)?.length ?? 0),
+    `Expected balanced parentheses, got: ${cutUnclosed}`,
+  );
+  assert.ok(cutUnclosed.endsWith('自动隐私门禁...'), `Expected clean unclosed group drop, got: ${cutUnclosed}`);
+
+  // 3. Another CJK+ASCII space case ("返回 webm") cuts at prior comma instead of leaving dangling verb "返回..."
+  const mixedPipeline =
+    '媒体下载的完整技术管线：搜索需校验 token（无头模式失败、桌面浏览器调试端口可行），下载接口返回 webm 媒体流，本地工具再转码为高码率音频并写入内嵌封面。';
+  const cutPipeline = truncateSummaryCleanly(mixedPipeline, 64);
+  assert.ok(cutPipeline.length <= 64, `Expected <= 64 chars, got ${cutPipeline.length}: ${cutPipeline}`);
+  assert.equal(cutPipeline.includes('返回...'), false, `Must not leave dangling CJK verb before ASCII token: ${cutPipeline}`);
+
+  // 4. Pure English prose without punctuation still cuts cleanly on ASCII word boundaries
+  const englishLong =
+    'Local-first Obsidian backed long-term memory infrastructure for multiple AI agents supporting hybrid retrieval and graph spreading across workspaces';
+  const cutEn = truncateSummaryCleanly(englishLong, 115);
+  assert.ok(cutEn.length <= 115);
+  assert.equal(cutEn.endsWith('retriev...'), false, `Must not cut mid-word in English: ${cutEn}`);
+  assert.ok(cutEn.endsWith('retrieval...'), `Expected ASCII word boundary, got: ${cutEn}`);
+
+  // 5. normalizeSummaryHook cleans wikilinks, inline tags, newlines, and enforces 115-char ceiling
+  const normalized = normalizeSummaryHook(
+    '基于 [[30-Projects/demo/index|DemoEngine]] 的多端同步方案\n支持离线索引与图谱扩展 #demo #sync',
+    'Fallback',
+  );
+  assert.equal(normalized, '基于 DemoEngine 的多端同步方案 支持离线索引与图谱扩展');
 });
