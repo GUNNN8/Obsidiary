@@ -12,6 +12,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node >= 22.13](https://img.shields.io/badge/Node-%3E%3D22.13.0-339933.svg)](https://nodejs.org/)
 [![MCP Compatible](https://img.shields.io/badge/Protocol-MCP%20%2B%20MCP%20Apps-6366f1.svg)](https://modelcontextprotocol.io/)
+[![GUNNN8/Obsidiary MCP server](https://glama.ai/mcp/servers/GUNNN8/Obsidiary/badges/score.svg)](https://glama.ai/mcp/servers/GUNNN8/Obsidiary)
 
 </div>
 
