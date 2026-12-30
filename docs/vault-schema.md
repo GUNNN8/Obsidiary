@@ -67,7 +67,7 @@ tags:
 anchors:                      # Optional: related file paths or URLs for freshness checks
   - src/index/db.ts
 relations:                    # Optional: typed graph edges (synced with body wikilinks)
-  - type: depends_on          # related | depends_on | requires | part_of | supersedes | contradicts | learned_from | uses
+  - type: depends_on          # related | depends_on | requires | part_of | supersedes | superseded_by | contradicts | learned_from | uses
     target: "[[40-Entities/node-built-in-sqlite|Node Built-in SQLite]]"
 valid_from: 2026-12-07T01:30:00+08:00
 valid_until:                  # Empty while current; set when superseded
@@ -105,7 +105,7 @@ Obsidian resolves `[[wikilinks]]` by **filename stem** (case-insensitive), not Y
 ### 3.4 Readable Filenames & Routing
 - New notes use `sanitizeNoteFilename(title)` preserving original casing, CJK characters, and single spaces while stripping leading dots/spaces and unsafe filesystem / Obsidian link characters (`<>:"/\|?*#[]^`), guarding both bare and dotted Windows reserved device names (`CON` → `CON note`, `CON.txt` → `note-CON.txt`, `PRN`, `AUX`, `NUL`, etc.), and prefixing reserved Workspace Vault slugs with `ws-`.
 - Project routing is unified: `type: project`, `domain: project`, or an explicit `project` field routes under `30-Projects/<project-slug>/`. Inside a Workspace Vault (`@<slug>`), omitted `project` defaults to `<slug>`.
-- Inline `#tag` extraction strips trailing `/` and ignores pure numbers / PR numbers like `#1713/`.
+- Inline `#tag` extraction preserves internal dotted version segments (e.g. `#v0.3`, `#python-3.14` without swallowing trailing sentence periods), strips trailing `/`, and ignores pure numbers / PR numbers like `#1713/`.
 
 ### 3.5 `memory://` URI Addressing
 All read, update, link, and graph operations accept any of:

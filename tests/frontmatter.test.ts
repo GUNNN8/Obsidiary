@@ -463,15 +463,15 @@ test('P0 summary hygiene: 115-char budget, wikilink/tag cleaning in deriveSummar
   assert.ok(merged.length <= 115, `Expected merged summary <= 115 chars, got ${merged.length}: ${merged}`);
 
   // 3. Reverse containment: evolved summary containing the existing primary clause adopts new summary cleanly without duplicating prefix
-  const baseLong = 'LeadCrm 战略重构与阶段打通路线（2026-12-15）';
-  const evolved = 'LeadCrm 战略重构与阶段打通路线（2026-12-15）；新增 Ego Lite 真机门禁修复';
+  const baseLong = 'AcmeDesk 战略重构与阶段打通路线（2026-12-15）';
+  const evolved = 'AcmeDesk 战略重构与阶段打通路线（2026-12-15）；新增 Playwright 真机门禁修复';
   const adopted = mergeSummaryOnAppend(baseLong, evolved, 'Fallback');
   assert.equal(adopted, evolved);
-  assert.equal(adopted.split('LeadCrm 战略重构').length - 1, 1, 'Must not duplicate existing primary prefix');
+  assert.equal(adopted.split('AcmeDesk 战略重构').length - 1, 1, 'Must not duplicate existing primary prefix');
 
   // 4. Local snippet that does NOT contain existing summary is merged after existing summary
-  const base = 'LeadCrm 极简三页式 AI 获客工作台终版蓝图';
-  const localHook = 'Windows 下 Ego Lite 登录门禁修复锚点';
+  const base = 'AcmeDesk 极简三页式 AI 协作工作台终版蓝图';
+  const localHook = 'Windows 下 Playwright 登录门禁修复锚点';
   const protectedMerge = mergeSummaryOnAppend(base, localHook, 'Fallback');
   assert.ok(protectedMerge.startsWith(base), `Expected existing primary summary preserved, got: ${protectedMerge}`);
   assert.ok(protectedMerge.includes(localHook));
@@ -524,4 +524,17 @@ test('Summary truncation prefers punctuation over CJK+ASCII transition spaces an
     'Fallback',
   );
   assert.equal(normalized, '基于 DemoEngine 的多端同步方案 支持离线索引与图谱扩展');
+});
+
+test('Stage 30: extractInlineTags preserves dotted version tags (#v0.3, #python-3.14) without swallowing trailing periods or leaking remainders into summaries', () => {
+  const tags = extractInlineTags(
+    '升级至 #v0.3 与 #v0.4.1，运行环境 #python-3.14. 纯数字 #1.2.3 与 #2026.12 忽略，句末标签 #release-v1.0.',
+  );
+  assert.deepEqual(tags, ['v0.3', 'v0.4.1', 'python-3.14', 'release-v1.0']);
+
+  const hook = normalizeSummaryHook(
+    '- [architecture] 核心引擎支持四大采集模式与离线质检 #v0.4 #python-3.14',
+    'Fallback',
+  );
+  assert.equal(hook, '核心引擎支持四大采集模式与离线质检');
 });

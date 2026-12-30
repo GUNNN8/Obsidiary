@@ -40,6 +40,7 @@ export const RELATION_TYPES = [
   'requires',
   'part_of',
   'supersedes',
+  'superseded_by',
   'contradicts',
   'learned_from',
   'uses',
@@ -229,13 +230,26 @@ export interface SaveMemoryInput {
   sourceAgent?: string;
 }
 
+export interface SimilarNoteCandidate {
+  id: string;
+  title: string;
+  relPath: string;
+  type?: MemoryType;
+  domain?: MemoryDomain;
+  summary?: string;
+  context?: string;
+  anchors?: string[];
+  score: number;
+}
+
 export interface SaveMemoryResult {
   action: 'created' | 'updated' | 'appended';
   id: string;
   uri: string;
   relPath: string;
   title: string;
-  similarNotes: { id: string; title: string; relPath: string; score: number }[];
+  similarNotes: SimilarNoteCandidate[];
+  potentialConflictHint?: string;
   hotIndexSynced: boolean;
   gitSnapshot?: string;
   gitSnapshotQueued?: boolean;

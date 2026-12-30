@@ -249,7 +249,7 @@ function writeParsedNoteRows(
     pushEdge(rel, true);
   }
   if (note.meta.superseded_by) {
-    pushEdge({ type: 'supersedes', target: note.meta.superseded_by }, true);
+    pushEdge({ type: 'superseded_by', target: note.meta.superseded_by }, true);
   }
   for (const wl of note.wikilinks) {
     const lower = wl.toLowerCase();

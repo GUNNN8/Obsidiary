@@ -16,6 +16,7 @@ export interface PprResult {
 const RELATION_WEIGHTS: Record<RelationType, number> = {
   contradicts: 1.35,
   supersedes: 1.3,
+  superseded_by: 1.3,
   depends_on: 1.2,
   requires: 1.2,
   part_of: 1.15,

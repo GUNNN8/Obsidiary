@@ -159,6 +159,12 @@ test('bi-temporal supersede hides outdated fact by default but supports historic
       marchRecall.hits.some((h) => h.id === newSave.id),
       false,
     );
+
+    // Stage 30: graph edge emitted from superseded note uses relationType="superseded_by" (old --superseded_by--> new)
+    const graph = service.inspectGraph({ center: newSave.id, depth: 1 });
+    const supEdge = graph.edges.find((e) => e.fromId === oldSave.id && e.toId === newSave.id);
+    assert.ok(supEdge, 'Expected directed edge from old superseded note to new note');
+    assert.equal(supEdge.relationType, 'superseded_by');
   } finally {
     cleanup();
   }

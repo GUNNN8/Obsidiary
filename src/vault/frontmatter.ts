@@ -28,7 +28,7 @@ const SAFE_ISO_TIMESTAMP_REGEX =
 const RAW_FM_PRIVATE_VISIBILITY_REGEX = /^\s*visibility\s*:\s*['"]?private['"]?/im;
 const RAW_FM_PRIVATE_TAG_REGEX = /(?:^|[\s,\[('"]|-\s*['"]?)#?private\b/i;
 const WIKILINK_REGEX = /(?<!!)\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]/g;
-const INLINE_TAG_REGEX = /(?:^|[\s(])#([\p{L}\p{N}_/-]+)/gu;
+const INLINE_TAG_REGEX = /(?:^|[\s(])#([\p{L}\p{N}_/-]+(?:\.[\p{L}\p{N}_/-]+)*)/gu;
 const OBSERVATION_REGEX = /^\s*[-*]\s+\[([a-zA-Z0-9_-]{1,32})\]\s+(.+?)\s*$/;
 const INLINE_RELATION_REGEX = /^\s*[-*]\s+([a-z_]{2,24})\s+\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|([^\]]*))?\]\]\s*$/i;
 
@@ -200,7 +200,6 @@ export function canonicalizeMarkdownWikilinks(
 export function normalizeRelationType(raw: string): RelationType {
   const lower = raw.trim().toLowerCase().replace(/-/g, '_');
   if (lower === 'relates_to' || lower === 'related_to') return 'related';
-  if (lower === 'superseded_by') return 'supersedes';
   if (lower === 'contrasts_with' || lower === 'conflicts_with') return 'contradicts';
   if (isIn(RELATION_TYPES, lower)) return lower;
   return 'related';
@@ -221,8 +220,8 @@ export function extractInlineTags(text: string): string[] {
   const stripped = stripCodeBlocks(text);
   for (const match of stripped.matchAll(INLINE_TAG_REGEX)) {
     const tag = (match[1] ?? '').trim().replace(/^\/+|\/+$/g, '').toLowerCase();
-    // Skip pure numbers, PR/issue refs like #1713/, or purely numeric date-like segments
-    if (tag && !/^\d+(?:[-_/]\d+)*$/.test(tag)) {
+    // Skip pure numbers, PR/issue refs like #1713/, or purely numeric version/date-like segments
+    if (tag && !/^\d+(?:[._/-]\d+)*$/.test(tag)) {
       found.add(tag);
     }
   }
@@ -313,7 +312,7 @@ function cleanSummaryHookText(raw: string): string {
     .replace(/^[-*]\s+(?:\[[^\]]+\]\s+)?/, '')
     .replace(/\[\[([^\]|#]+)(?:#[^\]|]*)?\|([^\]]+)\]\]/g, '$2')
     .replace(/\[\[([^\]|#]+)(?:#[^\]|]*)?\]\]/g, '$1')
-    .replace(/(?:^|\s)#[\p{L}\p{N}_/-]+/gu, ' ')
+    .replace(/(?:^|\s)#[\p{L}\p{N}_/-]+(?:\.[\p{L}\p{N}_/-]+)*/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }

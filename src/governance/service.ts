@@ -64,6 +64,7 @@ import {
   type RelationType,
   type SaveMemoryInput,
   type SaveMemoryResult,
+  type SimilarNoteCandidate,
   type StructuredObservationInput,
   type UpdateMemoryInput,
 } from '../types.js';
@@ -1163,16 +1164,33 @@ export class ObsidiaryService {
     content: string,
     domain: MemoryDomain,
     excludeId?: string,
-  ): { id: string; title: string; relPath: string; score: number }[] {
+    type?: MemoryType,
+  ): SimilarNoteCandidate[] {
     const querySet = computeTokenSet(`${title}\n${content.slice(0, 600)}`);
     const db = this.database.db;
     const ftsQuery = buildUnicodeFtsQuery(`${title} ${content.slice(0, 300)}`);
+
+    const isNormative =
+      type === 'preference' ||
+      type === 'feedback' ||
+      type === 'decision' ||
+      domain === 'profile' ||
+      domain === 'work' ||
+      domain === 'tech';
+    const candidateDomains: MemoryDomain[] = isNormative
+      ? [...new Set<MemoryDomain>([domain, 'profile', 'work', 'tech'])]
+      : [domain];
+    const domainPlaceholders = candidateDomains.map(() => '?').join(', ');
 
     type CandidateRow = {
       id: string;
       title: string;
       rel_path: string;
+      type: MemoryType;
+      domain: MemoryDomain;
       summary: string;
+      context: string | null;
+      anchors_json: string;
       body: string;
     };
 
@@ -1181,14 +1199,14 @@ export class ObsidiaryService {
       try {
         const ftsHits = db
           .prepare(`
-            SELECT n.id, n.title, n.rel_path, n.summary, n.body
+            SELECT n.id, n.title, n.rel_path, n.type, n.domain, n.summary, n.context, n.anchors_json, n.body
             FROM notes_fts f
             JOIN notes n ON n.id = f.note_id
-            WHERE notes_fts MATCH ? AND n.domain = ? AND n.status = 'active' AND n.visibility != 'private'
+            WHERE notes_fts MATCH ? AND n.domain IN (${domainPlaceholders}) AND n.status = 'active' AND n.visibility != 'private'
             ORDER BY bm25(notes_fts, 5.0, 3.0, 2.5, 2.0, 1.0) ASC
-            LIMIT 25
+            LIMIT 30
           `)
-          .all(ftsQuery, domain) as unknown as CandidateRow[];
+          .all(ftsQuery, ...candidateDomains) as unknown as CandidateRow[];
         for (const r of ftsHits) candidateMap.set(r.id, r);
       } catch {
         // Fallback below if FTS query syntax fails
@@ -1197,37 +1215,61 @@ export class ObsidiaryService {
 
     const exactRow = db
       .prepare(`
-        SELECT id, title, rel_path, summary, body
+        SELECT id, title, rel_path, type, domain, summary, context, anchors_json, body
         FROM notes
-        WHERE title_lower = ? AND domain = ? AND status = 'active' AND visibility != 'private'
+        WHERE title_lower = ? AND domain IN (${domainPlaceholders}) AND status = 'active' AND visibility != 'private'
         LIMIT 1
       `)
-      .get(title.toLowerCase(), domain) as unknown as CandidateRow | undefined;
+      .get(title.toLowerCase(), ...candidateDomains) as unknown as CandidateRow | undefined;
     if (exactRow) candidateMap.set(exactRow.id, exactRow);
 
     if (candidateMap.size === 0) {
       const fallbackRows = db
         .prepare(`
-          SELECT id, title, rel_path, summary, body
+          SELECT id, title, rel_path, type, domain, summary, context, anchors_json, body
           FROM notes
-          WHERE domain = ? AND status = 'active' AND visibility != 'private'
+          WHERE domain IN (${domainPlaceholders}) AND status = 'active' AND visibility != 'private'
           ORDER BY updated DESC
-          LIMIT 25
+          LIMIT 30
         `)
-        .all(domain) as unknown as CandidateRow[];
+        .all(...candidateDomains) as unknown as CandidateRow[];
       for (const r of fallbackRows) candidateMap.set(r.id, r);
     }
 
-    const matches: { id: string; title: string; relPath: string; score: number }[] = [];
+    const queryTitleSet = computeTokenSet(title);
+    const matches: SimilarNoteCandidate[] = [];
     for (const r of candidateMap.values()) {
       if (excludeId && r.id === excludeId) continue;
+      const noteTitleSet = computeTokenSet(r.title);
       const noteSet = computeTokenSet(`${r.title}\n${r.summary}\n${r.body.slice(0, 600)}`);
-      const sim = jaccardSimilarity(querySet, noteSet);
-      if (sim >= 0.35 || r.title.toLowerCase() === title.toLowerCase()) {
+      const fullSim = jaccardSimilarity(querySet, noteSet);
+      const titleSim = jaccardSimilarity(queryTitleSet, noteTitleSet);
+      let topicOverlapScore = 0;
+      if (queryTitleSet.size >= 3 && noteTitleSet.size >= 3) {
+        let qInNote = 0;
+        for (const t of queryTitleSet) {
+          if (noteSet.has(t)) qInNote++;
+        }
+        let nInQuery = 0;
+        for (const t of noteTitleSet) {
+          if (querySet.has(t)) nInQuery++;
+        }
+        const biContainment = 0.5 * (qInNote / queryTitleSet.size + nInQuery / noteTitleSet.size);
+        topicOverlapScore = biContainment * 0.72;
+      }
+      const sim = Math.max(fullSim, titleSim * 0.92, topicOverlapScore);
+      const minSim = r.domain === domain ? 0.35 : 0.34;
+      if (sim >= minSim || r.title.toLowerCase() === title.toLowerCase()) {
+        const anchors = parseJsonStringArray(r.anchors_json);
         matches.push({
           id: r.id,
           title: r.title,
           relPath: r.rel_path,
+          type: r.type,
+          domain: r.domain,
+          summary: r.summary,
+          ...(r.context ? { context: r.context } : {}),
+          ...(anchors.length > 0 ? { anchors } : {}),
           score: Number(sim.toFixed(3)),
         });
       }
@@ -1449,7 +1491,33 @@ export class ObsidiaryService {
     }
 
     finalBody = canonicalizeMarkdownWikilinks(finalBody, linkResolver.resolve);
-    const similarNotes = this.findSimilarNotes(cleanTitle, finalBody, input.domain, finalMeta.id);
+    const similarNotes = this.findSimilarNotes(
+      cleanTitle,
+      finalBody,
+      input.domain,
+      finalMeta.id,
+      input.type,
+    );
+    const incomingIsNormative =
+      input.type === 'preference' || input.type === 'feedback' || input.type === 'decision';
+    const conflictingCandidates = similarNotes.filter(
+      (n) =>
+        incomingIsNormative ||
+        n.type === 'preference' ||
+        n.type === 'feedback' ||
+        n.type === 'decision',
+    );
+    const potentialConflictHint =
+      conflictingCandidates.length > 0
+        ? `检测到 ${conflictingCandidates.length} 篇主题高度相近的既有活跃记忆（${conflictingCandidates
+            .slice(0, 2)
+            .map(
+              (c) =>
+                `《${c.title}》[${c.relPath}]${c.anchors && c.anchors.length > 0 ? ` (关联外部文件: ${c.anchors.join(', ')})` : ''}`,
+            )
+            .join('；')}）。请核对本次写入是否与既有记忆或宿主外部规则文件存在偏好反转/边界冲突：若存在冲突且用户尚未明确取舍，请主动通过宿主提问卡工具（首项置顶标注 "(Recommended)"）或正文编号方案（首项标注 "（推荐）"）询问用户应采用「全局替代（并同步外部规则文件）」「分场景共存（COEXIST 补齐 context）」还是「仅本次会话临时生效」。`
+        : undefined;
+
     const written = writeNoteAtomic(this.config, finalRelPath, finalMeta, finalBody);
     upsertSingleNoteInDb(this.database, written, existingRow?.id);
     this.queueNoteEmbedding(written.meta.id, written.meta.visibility);
@@ -1476,6 +1544,7 @@ export class ObsidiaryService {
       relPath: written.relPath,
       title: written.meta.title,
       similarNotes,
+      ...(potentialConflictHint ? { potentialConflictHint } : {}),
       hotIndexSynced: true,
       ...snap,
     };

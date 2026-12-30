@@ -340,14 +340,14 @@ test('P0 incremental upsert protects existing primary summary against local summ
         domain: 'project',
         project: 'demo-proj',
         mode: 'upsert',
-        summary: 'Windows 下 Ego Lite 登录门禁修复锚点',
+        summary: 'Windows 下 Playwright 登录门禁修复锚点',
         observations: [{ category: 'pitfall', text: 'shell: false 防止 cmd.exe 拆分脚本参数' }],
         sourceAgent: 'antigravity',
       });
       assert.equal(incRes.action, 'appended');
       const afterLocal = svc.readNotes([incRes.id]).found[0]!;
       assert.ok(afterLocal.meta.summary.includes('极简三页式 AI 获客工作台核心蓝图'));
-      assert.ok(afterLocal.meta.summary.includes('Ego Lite'));
+      assert.ok(afterLocal.meta.summary.includes('Playwright'));
 
       // 2. Incremental upsert passing an evolved summary containing the primary clause adopts it cleanly without prefix duplication
       const evolvedSummary = '极简三页式 AI 获客工作台核心蓝图与分阶段路线；已完成 P1 落地与真机验证';
@@ -588,6 +588,64 @@ test('P0 write lifecycle closure: append vs in-place replace vs archive-supersed
       assert.equal(rawAfter, rawBefore, 'Dream must never rewrite bloated evergreen note prose on disk');
     } finally {
       cleanSvc.close();
+    }
+
+    // Scenario 6 (Stage 30): Cross-domain normative conflict candidates + multi-client Conflict Resolution Gate instructions
+    const conflictVaultPath = path.join(tmp, 'conflict-vault');
+    const conflictHistPath = path.join(tmp, 'conflict-history.sqlite');
+    const conflictCfg = resolveConfig({
+      vaultPath: conflictVaultPath,
+      historyPath: conflictHistPath,
+      gitAutoSnapshot: false,
+      syncDshAgentsMd: false,
+    });
+    const conflictSvc = new ObsidiaryService(conflictCfg, undefined, {
+      asyncGit: false,
+      asyncEmbeddings: false,
+    });
+    try {
+      const priorRule = conflictSvc.saveMemory({
+        title: '本地浏览器前端 E2E 测试工具偏好',
+        type: 'preference',
+        domain: 'profile',
+        summary: '本地前端 UI 与 E2E 测试验收默认优先使用外置浏览器沙箱工具',
+        content: '在本机进行前端 UI 验证与 E2E 测试验收时，优先使用外置浏览器沙箱工具执行自动化脚本。',
+        anchors: ['~/.config/agent-rules/browser-testing.md'],
+        sourceAgent: 'antigravity',
+      });
+      assert.equal(priorRule.potentialConflictHint, undefined);
+
+      // Saving a potentially conflicting feedback note in a DIFFERENT normative domain ('work')
+      // must surface priorRule in similarNotes with summary + anchors and emit potentialConflictHint.
+      const nextFeedback = conflictSvc.saveMemory({
+        title: '本地前端 E2E 测试验收改用内置浏览器',
+        type: 'feedback',
+        domain: 'work',
+        why: '外置浏览器沙箱容易提前关闭窗口打断验收流程，与历史规则存在冲突',
+        howToApply: '本地前端 UI 与 E2E 测试验收默认优先调用宿主内置浏览器，仅无内置浏览器时回退外置工具',
+        sourceAgent: 'antigravity',
+      });
+      const hit = nextFeedback.similarNotes.find((n) => n.id === priorRule.id);
+      assert.ok(hit, 'Expected cross-domain (profile <-> work) normative similarity candidate');
+      assert.equal(hit.type, 'preference');
+      assert.equal(hit.domain, 'profile');
+      assert.ok(hit.summary?.includes('外置浏览器'));
+      assert.deepEqual(hit.anchors, ['~/.config/agent-rules/browser-testing.md']);
+      assert.ok(
+        nextFeedback.potentialConflictHint?.includes('(Recommended)') &&
+          nextFeedback.potentialConflictHint?.includes('browser-testing.md'),
+        `Expected potentialConflictHint with Recommended guidance & anchor hint, got: ${nextFeedback.potentialConflictHint}`,
+      );
+
+      // Multi-client protocol check
+      const agyProtocol = buildAntigravityRulesMd(conflictVaultPath);
+      assert.ok(agyProtocol.includes('写入冲突主动询问'));
+      assert.ok(agyProtocol.includes('ask_question'));
+      assert.ok(agyProtocol.includes('(Recommended)'));
+      const hotMd = fs.readFileSync(path.join(conflictVaultPath, 'MEMORY.md'), 'utf8');
+      assert.ok(hotMd.includes('Recommended/推荐'));
+    } finally {
+      conflictSvc.close();
     }
   } finally {
     if (prevCfgEnv === undefined) delete process.env.OBSIDIARY_CONFIG_PATH;

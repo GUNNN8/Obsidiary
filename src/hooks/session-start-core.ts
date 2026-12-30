@@ -57,7 +57,7 @@ function buildCompactProtocolSummary(vaultPathForwardSlash: string, hostKind: Se
     '## Obsidiary 跨 Agent 协作纪律（精简）',
     `- **直调 MCP 严禁扫盘**：读写删查均直接调 Obsidiary MCP 工具（\`${prefix}memory_*\`），严禁终端命令扫 \`${vaultPathForwardSlash}\`。`,
     `- **0 轮直答 & 反问前先查**：已注入内容能直接答则 0 工具回复；问题隐含个人身份/背景/偏好/设备且摘要未写明细节时，先调 \`${prefix}memory_recall\` 或 \`${prefix}memory_read(["10-Profile/about-me", "10-Profile/preferences"])\` 核实再答复或反问。`,
-    `- **主动静默直记**：遇到跨会话长期有价值的事实（身份背景、实测硬件/环境、稳定偏好、纠偏 \`feedback\` 含 \`why\`+\`how_to_apply\`、架构决策、项目/生活近况），直接 1 步静默 \`${prefix}memory_save\`（默认 \`upsert\` 无损增量合并，旧方案下线用 \`superseded_by\` 归档）；不存临时调试流水、任务进度或密钥；删除 1 步调 \`${prefix}memory_delete\`。`,
+    `- **主动静默直记 & 冲突主动询问**：遇到无冲突的跨会话长期有价值事实（身份背景、实测硬件/环境、稳定偏好、纠偏 \`feedback\` 含 \`why\`+\`how_to_apply\`、架构决策、项目/生活近况），直接 1 步静默 \`${prefix}memory_save\`（默认 \`upsert\` 无损增量合并，旧方案下线用 \`superseded_by\` 归档）；**若与既有活跃记忆或外部规则文件冲突且用户未明确取舍，严禁静默打架，必须主动通过提问卡或正文方案（首项置顶标注 Recommended/推荐）询问用户采用全局替代（含同步外部规则）、分场景共存还是仅本次临时生效**；不存临时调试流水、任务进度或密钥；删除 1 步调 \`${prefix}memory_delete\`。`,
     `- **双库防污染与隐私**：命中工作区专属库 \`@<slug>\` 时，写/改/删必须显式传 \`vault: "<slug>"\` 或 \`vault: "global"\`；非本工作区默认忽略其他专属库，仅用户明确点名时传 \`cross_workspace: true\`；私密内容标 \`visibility: "private"\`；用户明确要求为工作区建独立库时先说明默认配置再调 \`${prefix}memory_vault_create\`。`,
     `- **可视化控制面板**：当用户想查看记忆面板/统计、配置 Auto-Dream/向量模型或 API Key、回滚快照、排查检索或管理多端接入时，主动调用 \`${prefix}memory_console({ open_browser: true })\` 打开本地控制面板（\`http://127.0.0.1:4319\`）并附上链接。`,
   ];
