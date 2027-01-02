@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.3] - 2027-01-02
+
+### Added
+- **Conflict Resolution Gate Across All Clients & Server-Side Conflict Hints**: Updated Antigravity rules, DeepSeek Harness (`dsh-obsidiary`) protocol, Claude Code/Codex managed instructions, `MEMORY.md` footer discipline, and MCP `instructions` / `memory_save` descriptions so unconflicting writes remain silent 1-step saves while conflicts with existing active memories or host rules prompt the user for an explicit decision (global supersede, scoped `COEXIST`, or session-only); upgraded `findSimilarNotes` and `memory_save` to detect cross-domain normative overlaps (`preference`/`feedback`/`decision` across `profile`/`work`/`tech`) with title/term coverage scoring and return `potentialConflictHint`.
+- **Glama MCP Score Badge**: Added the Glama MCP quality score badge to `README.md` and `README.zh-CN.md`.
+
+### Fixed
+- **Dotted Inline Tag Parsing**: Updated `extractInlineTags` and summary hook cleanup in `src/vault/frontmatter.ts` to preserve internal dots in versioned tags (such as `#v0.3` and `#python-3.14`) without swallowing trailing sentence periods.
+- **`superseded_by` Knowledge Graph Edge Direction**: Added `'superseded_by'` to `RELATION_TYPES` (PPR weight `1.3`) and corrected archival supersession graph edges to point from the superseded note to its replacement (`old --[superseded_by]--> new`).
+
 ## [0.2.2] - 2026-12-25
 
 ### Fixed
